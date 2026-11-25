@@ -53,10 +53,10 @@ try {
         CreatedUtc = [DateTime]::UtcNow.ToString('o')
         Fingerprint = Get-KeyFingerprint $blob
     }
-    $source = [Security.Cryptography.RSACng]::new(3072)
-    $target = [Security.Cryptography.RSACng]::new(3072)
-    $sourcePin = [Security.Cryptography.RSACng]::new()
-    $targetPin = [Security.Cryptography.RSACng]::new()
+    $source = [Security.Cryptography.ECDsaCng]::new(256)
+    $target = [Security.Cryptography.ECDsaCng]::new(256)
+    $sourcePin = [Security.Cryptography.ECDsaCng]::new(256)
+    $targetPin = [Security.Cryptography.ECDsaCng]::new(256)
     $sourcePin.ImportParameters($source.ExportParameters($false))
     $targetPin.ImportParameters($target.ExportParameters($false))
     $context = @{

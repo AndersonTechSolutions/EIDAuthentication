@@ -98,8 +98,8 @@ function Invoke-EidJournaledTransferImport {
         [Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{32}\z', Options='None')][string]$AttemptId,
         [Parameter(Mandatory)][byte[]]$Sealed,
         [Parameter(Mandatory)][string]$SourceSignature,
-        [Parameter(Mandatory)][Security.Cryptography.RSA]$PinnedSourceSigningKey,
-        [Parameter(Mandatory)][Security.Cryptography.RSA]$LocalTargetSigningKey,
+        [Parameter(Mandatory)][Security.Cryptography.AsymmetricAlgorithm]$PinnedSourceSigningKey,
+        [Parameter(Mandatory)][Security.Cryptography.AsymmetricAlgorithm]$LocalTargetSigningKey,
         [Parameter(Mandatory)][scriptblock]$InstallEnrollment,
         [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow
     )

@@ -69,6 +69,33 @@ try {
     if ($verified -cne $key -or $issuedOffer.Offer.expires_utc -cne $offer.expires_utc) {
         throw 'The recipient did not issue a valid five-minute offer.'
     }
+    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+        $stationSigner = [Security.Cryptography.ECDsaCng]::new(256)
+        $otherStationSigner = [Security.Cryptography.ECDsaCng]::new(256)
+    } else {
+        $stationSigner = [Security.Cryptography.ECDsa]::Create([Security.Cryptography.ECCurve+NamedCurves]::nistP256)
+        $otherStationSigner = [Security.Cryptography.ECDsa]::Create([Security.Cryptography.ECCurve+NamedCurves]::nistP256)
+    }
+    try {
+        $ecOffer = New-EidSignedTransferOffer $policy $key $stationSigner -Now $now
+        if ([Convert]::FromBase64String($ecOffer.Signature).Length -ne 64) { throw 'Expected fixed-width P-256 signature.' }
+        $verified = Confirm-EidTransferOffer $ecOffer.Offer $ecOffer.Signature $key $policy $stationSigner -Now $now
+        if ($verified -cne $key) { throw 'The P-256 signed offer did not verify.' }
+        Assert-Rejected 'Wrong P-256 station' {
+            Confirm-EidTransferOffer $ecOffer.Offer $ecOffer.Signature $key $policy $otherStationSigner -Now $now
+        }
+        Assert-Rejected 'ECDSA signature supplied for pinned RSA' {
+            Confirm-EidTransferOffer $ecOffer.Offer $ecOffer.Signature $key $policy $pinned -Now $now
+        }
+        $fixture = [Text.Encoding]::ASCII.GetBytes('synthetic P-256 encrypted enrollment')
+        $sig = New-EidTransferEnvelopeSignature $ecOffer.Offer $fixture $otherStationSigner -Now $now
+        $hash = Confirm-EidTransferEnvelope $ecOffer.Offer $fixture $sig $otherStationSigner -Now $now
+        $ack = New-EidTransferAcknowledgement $ecOffer.Offer $hash $stationSigner
+        Confirm-EidTransferAcknowledgement $ecOffer.Offer $hash $ack $stationSigner
+    } finally {
+        $stationSigner.Dispose()
+        $otherStationSigner.Dispose()
+    }
     Assert-Rejected 'Recipient trying to sign its own station as the source' {
         $wrong = $policy.Clone(); $wrong.source_id = $wrong.target_id
         New-EidSignedTransferOffer $wrong $key $signer -Now $now
