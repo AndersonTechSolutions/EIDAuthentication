@@ -47,7 +47,7 @@ namespace Ats.BadgeTransfer
             finally { if (buffer != IntPtr.Zero) NetApiBufferFree(buffer); }
         }
 
-        public static async Task<byte[]> SealAsync(string sourceAccount, string sourceSid, byte[] certificateSha256,
+        public static byte[] Seal(string sourceAccount, string sourceSid, byte[] certificateSha256,
             EnrollmentSealer sealForVerifiedRecipient, CancellationToken cancel)
         {
             RequireSystem();
@@ -61,9 +61,11 @@ namespace Ats.BadgeTransfer
             byte[] copy = null;
             try
             {
-                if (!await HasUsableEnrollmentAsync(sourceAccount, sourceSid, cancel).ConfigureAwait(false))
+                // The caller's sealing delegate can be a PowerShell scriptblock.
+                // Keep it on the invoking runspace thread.
+                if (!HasUsableEnrollmentAsync(sourceAccount, sourceSid, cancel).GetAwaiter().GetResult())
                     throw new InvalidDataException("Windows enrollment is missing, has no saved PIN, or needs a refresh.");
-                await RunNativeAsync(NativeOperation.Export, sourceAccount, null, copyFile, cancel).ConfigureAwait(false);
+                RunNativeAsync(NativeOperation.Export, sourceAccount, null, copyFile, cancel).GetAwaiter().GetResult();
                 copy = ReadBoundedFile(copyFile, EnrollmentCopy.MaxLength);
                 EnrollmentCopy.Validate(copy, sourceAccount, certificateSha256);
                 RequireLocalAccount(sourceAccount, sourceSid);

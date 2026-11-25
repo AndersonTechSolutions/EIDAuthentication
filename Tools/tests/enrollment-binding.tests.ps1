@@ -65,8 +65,8 @@ if ($onWindows) {
         $sealed = [System.Collections.Generic.List[string]]::new()
         $fixtureSealer = [Ats.BadgeTransfer.EnrollmentSealer]{ param($fixture); $sealed.Add('called'); return ,$fixture }
         Must-Refuse 'Enrollment export under a non-service identity' {
-            [Ats.BadgeTransfer.BoundEnrollmentStorage]::SealAsync($account.Name, $identity.User.Value, $approved,
-                $fixtureSealer, [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+            [Ats.BadgeTransfer.BoundEnrollmentStorage]::Seal($account.Name, $identity.User.Value, $approved,
+                $fixtureSealer, [Threading.CancellationToken]::None)
         }
         if ($sealed.Count -ne 0) { throw 'Unapproved caller accessed the export path.' }
         $copy = [byte[]]$valid.Clone()

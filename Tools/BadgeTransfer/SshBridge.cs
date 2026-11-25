@@ -14,7 +14,7 @@ namespace Ats.BadgeTransfer
                 return 2;
             try
             {
-                using (var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(22)))
+                using (var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(45)))
                     RelayAsync(deadline.Token).GetAwaiter().GetResult();
                 return 0;
             }

@@ -101,6 +101,7 @@ function Invoke-EidJournaledTransferImport {
         [Parameter(Mandatory)][Security.Cryptography.AsymmetricAlgorithm]$PinnedSourceSigningKey,
         [Parameter(Mandatory)][Security.Cryptography.AsymmetricAlgorithm]$LocalTargetSigningKey,
         [Parameter(Mandatory)][scriptblock]$InstallEnrollment,
+        [System.Collections.IDictionary]$ExpectedBinding,
         [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow
     )
     $ErrorActionPreference = 'Stop'
@@ -111,6 +112,15 @@ function Invoke-EidJournaledTransferImport {
         if ($entry.State -cne 'pending') { throw 'This attempt is no longer pending.' }
         $offer = [ordered]@{}
         foreach ($field in $entry.Offer.PSObject.Properties) { $offer.Add($field.Name, $field.Value) }
+        if ($null -ne $ExpectedBinding) {
+            $fields = 'attempt_id','source_id','target_id','assignment_id','source_sid','target_sid','badge_sha256'
+            if ($ExpectedBinding.Count -ne $fields.Count) { throw 'Incomplete current transfer approval.' }
+            foreach ($name in $fields) {
+                if ($ExpectedBinding.Keys -cnotcontains $name -or $ExpectedBinding[$name] -cne $offer[$name]) {
+                    throw 'The pending offer no longer matches the approved badge assignment.'
+                }
+            }
+        }
         $install = {
             param([byte[]]$VerifiedCiphertext)
             # Commit the claim before crossing into the Windows enrollment store.
