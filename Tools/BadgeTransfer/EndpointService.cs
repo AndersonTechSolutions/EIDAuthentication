@@ -86,7 +86,7 @@ namespace Ats.BadgeTransfer
             while (!cancel.IsCancellationRequested)
             {
                 try { await pipe.ServeOneAsync(cancel).ConfigureAwait(false); continue; }
-                catch (Exception) { }
+                catch (Exception error) { RecordFailure("pipe", error); }
                 if (!cancel.IsCancellationRequested)
                     await Task.Delay(100, cancel).ConfigureAwait(false);
             }
@@ -124,8 +124,30 @@ namespace Ats.BadgeTransfer
                     await discardErrors.ConfigureAwait(false);
                     return reply;
                 }
+                catch (Exception error)
+                {
+                    RecordFailure("handler", error);
+                    throw;
+                }
                 finally { Terminate(child); }
             }
+        }
+
+        private static void RecordFailure(string stage, Exception error)
+        {
+            // The installer protects the state directory. Record only exception
+            // category and boundary, never error text, arguments or payload.
+            try
+            {
+                string log = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                    @"ATS\BadgeTransfer\state\endpoint-diagnostics.log");
+                if (new FileInfo(log).Exists && new FileInfo(log).Length >= 65536)
+                    return;
+                File.AppendAllText(log, DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture)
+                    + " " + stage + " " + error.GetType().Name + Environment.NewLine);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
 
         private static void Terminate(Process child)

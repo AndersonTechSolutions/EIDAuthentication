@@ -1,4 +1,6 @@
 using System;
+using System.ComponentModel;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -18,11 +20,11 @@ namespace Ats.BadgeTransfer
                     RelayAsync(deadline.Token).GetAwaiter().GetResult();
                 return 0;
             }
-            catch (Exception)
-            {
-                Console.Error.WriteLine("Badge transfer endpoint unavailable or refused.");
-                return 1;
-            }
+            catch (UnauthorizedAccessException) { return 3; }
+            catch (Win32Exception) { return 4; }
+            catch (EndOfStreamException) { return 5; }
+            catch (IOException) { return 6; }
+            catch (Exception) { return 1; }
         }
 
         private static async Task RelayAsync(CancellationToken cancel)
