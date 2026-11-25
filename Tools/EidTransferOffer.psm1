@@ -48,10 +48,46 @@ function Get-TransferEncryptionKeyHash([string]$KeyText) {
         $blob[27] -lt 128 -or ($blob[410] -band 1) -ne 1) {
         throw 'Invalid RSA transfer encryption public key.'
     }
+    return (Get-Sha256Hex $blob)
+}
+
+function Get-Sha256Hex([byte[]]$Bytes) {
     $sha256 = [Security.Cryptography.SHA256]::Create()
     try {
-        return [BitConverter]::ToString($sha256.ComputeHash($blob)).Replace('-', '').ToLowerInvariant()
+        return [BitConverter]::ToString($sha256.ComputeHash($Bytes)).Replace('-', '').ToLowerInvariant()
     } finally { $sha256.Dispose() }
+}
+
+function New-TransferSignature([byte[]]$Bytes, [Security.Cryptography.RSA]$Key) {
+    if ($Key.KeySize -notin 3072, 4096) { throw 'Invalid transfer signing key size.' }
+    $signature = $Key.SignData($Bytes, [Security.Cryptography.HashAlgorithmName]::SHA256,
+        [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+    return [Convert]::ToBase64String($signature)
+}
+
+function Assert-TransferSignature([byte[]]$Bytes, [string]$Signature, [Security.Cryptography.RSA]$PinnedKey) {
+    if ($PinnedKey.KeySize -notin 3072, 4096 -or $Signature.Length -gt 684 -or
+        $Signature -cnotmatch '\A[A-Za-z0-9+/]+={0,2}\z') {
+        throw 'Invalid transfer signature encoding or signing key.'
+    }
+    $decoded = [Convert]::FromBase64String($Signature)
+    if ($decoded.Length -ne ($PinnedKey.KeySize / 8) -or
+        [Convert]::ToBase64String($decoded) -cne $Signature -or
+        -not $PinnedKey.VerifyData($Bytes, $decoded,
+            [Security.Cryptography.HashAlgorithmName]::SHA256,
+            [Security.Cryptography.RSASignaturePadding]::Pkcs1)) {
+        throw 'Transfer signature does not match the pinned signer.'
+    }
+}
+
+function Assert-TransferOfferLifetime($Offer, [DateTimeOffset]$Now) {
+    $issued = [long]$Offer.issued_utc
+    $expires = [long]$Offer.expires_utc
+    $utcSeconds = $Now.ToUnixTimeSeconds()
+    if ($issued -gt ($utcSeconds + 30) -or $expires -le $utcSeconds -or
+        $expires -le $issued -or ($expires - $issued) -gt 300) {
+        throw 'Transfer offer is outside its validity window.'
+    }
 }
 
 function New-EidSignedTransferOffer {
@@ -64,7 +100,6 @@ function New-EidSignedTransferOffer {
     )
 
     if ($ApprovedContext.Count -ne $script:ContextFields.Count) { throw 'Missing approved attempt context.' }
-    if ($LocalSigningKey.KeySize -notin 3072, 4096) { throw 'Invalid destination signing key size.' }
     $offer = [ordered]@{}
     foreach ($field in $script:ContextFields) {
         if ($ApprovedContext.Keys -cnotcontains $field) { throw 'Missing approved attempt context.' }
@@ -76,12 +111,9 @@ function New-EidSignedTransferOffer {
     $offer.issued_utc = $utcSeconds.ToString($invariant)
     $offer.expires_utc = ($utcSeconds + 300).ToString($invariant)
     $offer.encryption_key_sha256 = Get-TransferEncryptionKeyHash $TransferKey
-    $signature = $LocalSigningKey.SignData((Get-EidTransferOfferSigningBytes $offer),
-        [Security.Cryptography.HashAlgorithmName]::SHA256,
-        [Security.Cryptography.RSASignaturePadding]::Pkcs1)
     [pscustomobject]@{
         Offer = $offer
-        Signature = [Convert]::ToBase64String($signature)
+        Signature = New-TransferSignature (Get-EidTransferOfferSigningBytes $offer) $LocalSigningKey
         TransferKey = $TransferKey
     }
 }
@@ -107,31 +139,128 @@ function Confirm-EidTransferOffer {
     }
     if ($Offer.source_id -ceq $Offer.target_id) { throw 'Transfer peers must be different stations.' }
 
-    $issued = [long]$Offer.issued_utc
-    $expires = [long]$Offer.expires_utc
-    $utcSeconds = $Now.ToUnixTimeSeconds()
-    if ($issued -gt ($utcSeconds + 30) -or $expires -le $utcSeconds -or
-        $expires -le $issued -or ($expires - $issued) -gt 300) {
-        throw 'Transfer offer is outside its validity window.'
-    }
+    Assert-TransferOfferLifetime $Offer $Now
     if ($TransferKey.Length -ne 557 -or
         (Get-TransferEncryptionKeyHash $TransferKey) -cne $Offer.encryption_key_sha256) {
         throw 'Transfer offer does not match the recipient encryption key.'
     }
 
-    if ($PinnedTargetSigningKey.KeySize -notin 3072, 4096 -or
-        $Signature.Length -gt 684 -or $Signature -cnotmatch '\A[A-Za-z0-9+/]+={0,2}\z') {
-        throw 'Invalid transfer offer signature encoding or signing key.'
-    }
-    $signatureBytes = [Convert]::FromBase64String($Signature)
-    if ($signatureBytes.Length -ne ($PinnedTargetSigningKey.KeySize / 8) -or
-        [Convert]::ToBase64String($signatureBytes) -cne $Signature -or
-        -not $PinnedTargetSigningKey.VerifyData($signingBytes, $signatureBytes,
-            [Security.Cryptography.HashAlgorithmName]::SHA256,
-            [Security.Cryptography.RSASignaturePadding]::Pkcs1)) {
-        throw 'Transfer offer signature does not match the pinned destination signer.'
-    }
+    Assert-TransferSignature $signingBytes $Signature $PinnedTargetSigningKey
     return $TransferKey
 }
 
-Export-ModuleMember -Function Get-EidTransferOfferSigningBytes, New-EidSignedTransferOffer, Confirm-EidTransferOffer
+function Get-EnvelopeSha256([byte[]]$Sealed) {
+    if ($Sealed.Length -eq 0 -or $Sealed.Length -gt 262144) { throw 'Invalid sealed envelope length.' }
+    return (Get-Sha256Hex $Sealed)
+}
+
+function Get-TransferProofBytes([string]$Domain, [byte[]]$OfferBytes, [string]$EnvelopeSha256) {
+    if ($EnvelopeSha256 -cnotmatch '\A[0-9a-f]{64}\z') { throw 'Invalid sealed envelope digest.' }
+    $offerSha256 = Get-Sha256Hex $OfferBytes
+    return ,([Text.Encoding]::ASCII.GetBytes("$Domain`noffer_sha256=$offerSha256`nenvelope_sha256=$EnvelopeSha256`n"))
+}
+
+function New-EidTransferEnvelopeSignature {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][System.Collections.IDictionary]$VerifiedOffer,
+        [Parameter(Mandatory)][byte[]]$Sealed,
+        [Parameter(Mandatory)][Security.Cryptography.RSA]$LocalSourceSigningKey,
+        [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow
+    )
+    $offerBytes = Get-EidTransferOfferSigningBytes $VerifiedOffer
+    Assert-TransferOfferLifetime $VerifiedOffer $Now
+    $proof = Get-TransferProofBytes 'EID-SOURCE-ENVELOPE-V1' $offerBytes (Get-EnvelopeSha256 $Sealed)
+    return (New-TransferSignature $proof $LocalSourceSigningKey)
+}
+
+function Confirm-EidTransferEnvelope {
+    [CmdletBinding()]
+    param(
+        # Read the offer from the destination's pending-attempt record.
+        [Parameter(Mandatory)][System.Collections.IDictionary]$PendingOffer,
+        [Parameter(Mandatory)][byte[]]$Sealed,
+        [Parameter(Mandatory)][string]$Signature,
+        [Parameter(Mandatory)][Security.Cryptography.RSA]$PinnedSourceSigningKey,
+        [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow
+    )
+    $offerBytes = Get-EidTransferOfferSigningBytes $PendingOffer
+    Assert-TransferOfferLifetime $PendingOffer $Now
+    $envelopeSha256 = Get-EnvelopeSha256 $Sealed
+    $proof = Get-TransferProofBytes 'EID-SOURCE-ENVELOPE-V1' $offerBytes $envelopeSha256
+    Assert-TransferSignature $proof $Signature $PinnedSourceSigningKey
+    return $envelopeSha256
+}
+
+function Invoke-EidVerifiedTransferSeal {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Offer,
+        [Parameter(Mandatory)][string]$OfferSignature,
+        [Parameter(Mandatory)][string]$TransferKey,
+        [Parameter(Mandatory)][System.Collections.IDictionary]$ExpectedContext,
+        [Parameter(Mandatory)][Security.Cryptography.RSA]$PinnedTargetSigningKey,
+        [Parameter(Mandatory)][Security.Cryptography.RSA]$LocalSourceSigningKey,
+        [Parameter(Mandatory)][scriptblock]$SealEnrollment,
+        [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow
+    )
+    $ErrorActionPreference = 'Stop'
+    if ($LocalSourceSigningKey.KeySize -notin 3072, 4096) { throw 'Invalid source signing key size.' }
+    $snapshot = [System.Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
+    foreach ($entry in $Offer.GetEnumerator()) { $snapshot.Add($entry.Key, $entry.Value) }
+    $verifiedKey = Confirm-EidTransferOffer $snapshot $OfferSignature $TransferKey $ExpectedContext $PinnedTargetSigningKey -Now $Now
+    $sealed = & $SealEnrollment $verifiedKey
+    if ($sealed -isnot [byte[]]) { throw 'The enrollment sealer must return exactly one byte array.' }
+    $ciphertext = $sealed.Clone()
+    [pscustomobject]@{
+        Sealed = $ciphertext
+        Signature = New-EidTransferEnvelopeSignature $snapshot $ciphertext $LocalSourceSigningKey -Now $Now
+    }
+}
+
+function Invoke-EidVerifiedTransferOpen {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][System.Collections.IDictionary]$PendingOffer,
+        [Parameter(Mandatory)][byte[]]$Sealed,
+        [Parameter(Mandatory)][string]$Signature,
+        [Parameter(Mandatory)][Security.Cryptography.RSA]$PinnedSourceSigningKey,
+        [Parameter(Mandatory)][scriptblock]$OpenEnrollment,
+        [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow
+    )
+    $ErrorActionPreference = 'Stop'
+    if ($Sealed.Length -gt 262144) { throw 'Invalid sealed envelope length.' }
+    $ciphertext = $Sealed.Clone()
+    $envelopeSha256 = Confirm-EidTransferEnvelope $PendingOffer $ciphertext $Signature $PinnedSourceSigningKey -Now $Now
+    & $OpenEnrollment $ciphertext | Out-Null
+    return $envelopeSha256
+}
+
+function New-EidTransferAcknowledgement {
+    [CmdletBinding()]
+    param(
+        # The destination supplies its completed import record only after the write succeeds.
+        [Parameter(Mandatory)][System.Collections.IDictionary]$CompletedOffer,
+        [Parameter(Mandatory)][string]$EnvelopeSha256,
+        [Parameter(Mandatory)][Security.Cryptography.RSA]$LocalTargetSigningKey
+    )
+    $proof = Get-TransferProofBytes 'EID-DESTINATION-IMPORT-ACK-V1' (Get-EidTransferOfferSigningBytes $CompletedOffer) $EnvelopeSha256
+    return (New-TransferSignature $proof $LocalTargetSigningKey)
+}
+
+function Confirm-EidTransferAcknowledgement {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][System.Collections.IDictionary]$ExpectedOffer,
+        [Parameter(Mandatory)][string]$EnvelopeSha256,
+        [Parameter(Mandatory)][string]$Signature,
+        [Parameter(Mandatory)][Security.Cryptography.RSA]$PinnedTargetSigningKey
+    )
+    # Completed results can be reconciled after the offer's expiry.
+    $proof = Get-TransferProofBytes 'EID-DESTINATION-IMPORT-ACK-V1' (Get-EidTransferOfferSigningBytes $ExpectedOffer) $EnvelopeSha256
+    Assert-TransferSignature $proof $Signature $PinnedTargetSigningKey
+}
+
+Export-ModuleMember -Function Get-EidTransferOfferSigningBytes, New-EidSignedTransferOffer, Confirm-EidTransferOffer,
+    New-EidTransferEnvelopeSignature, Confirm-EidTransferEnvelope, Invoke-EidVerifiedTransferSeal,
+    Invoke-EidVerifiedTransferOpen, New-EidTransferAcknowledgement, Confirm-EidTransferAcknowledgement

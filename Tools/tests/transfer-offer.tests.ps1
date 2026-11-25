@@ -73,6 +73,81 @@ try {
         $wrong = $policy.Clone(); $wrong.source_id = $wrong.target_id
         New-EidSignedTransferOffer $wrong $key $signer -Now $now
     }
+    $sealed = [Text.Encoding]::ASCII.GetBytes('synthetic encrypted enrollment')
+    $sourcePin = New-TestSigner
+    try {
+        $sourcePin.ImportParameters($stranger.ExportParameters($false))
+        $seal = New-EidTransferEnvelopeSignature $issuedOffer.Offer $sealed $stranger -Now $now
+        $envelopeHash = Confirm-EidTransferEnvelope $issuedOffer.Offer $sealed $seal $sourcePin -Now $now
+        Assert-Rejected 'Envelope signed by the destination instead of source' {
+            Confirm-EidTransferEnvelope $issuedOffer.Offer $sealed $seal $pinned -Now $now
+        }
+        Assert-Rejected 'Changed ciphertext' {
+            $changed = [byte[]]$sealed.Clone(); $changed[3] = 0
+            Confirm-EidTransferEnvelope $issuedOffer.Offer $changed $seal $sourcePin -Now $now
+        }
+        Assert-Rejected 'Envelope replay using a different pending offer' {
+            $otherAttempt = $issuedOffer.Offer.Clone()
+            $otherAttempt['attempt_id'] = '4d' * 16
+            Confirm-EidTransferEnvelope $otherAttempt $sealed $seal $sourcePin -Now $now
+        }
+        Assert-Rejected 'Envelope for an expired pending offer' {
+            Confirm-EidTransferEnvelope $issuedOffer.Offer $sealed $seal $sourcePin -Now $now.AddMinutes(5)
+        }
+        Assert-Rejected 'Envelope signature used as a target offer signature' {
+            Confirm-EidTransferOffer $issuedOffer.Offer $seal $key $policy $sourcePin -Now $now
+        }
+        Assert-Rejected 'Oversized ciphertext' {
+            New-EidTransferEnvelopeSignature $issuedOffer.Offer ([byte[]]::new(262145)) $stranger -Now $now
+        }
+
+        $receipt = New-EidTransferAcknowledgement $issuedOffer.Offer $envelopeHash $signer
+        Confirm-EidTransferAcknowledgement $issuedOffer.Offer $envelopeHash $receipt $pinned
+        Assert-Rejected 'Receipt signed by the source instead of target' {
+            Confirm-EidTransferAcknowledgement $issuedOffer.Offer $envelopeHash $receipt $sourcePin
+        }
+        Assert-Rejected 'Receipt for different ciphertext' {
+            Confirm-EidTransferAcknowledgement $issuedOffer.Offer ('0' * 64) $receipt $pinned
+        }
+        Assert-Rejected 'Receipt for different attempt' {
+            $otherAttempt = $issuedOffer.Offer.Clone()
+            $otherAttempt['attempt_id'] = '4d' * 16
+            Confirm-EidTransferAcknowledgement $otherAttempt $envelopeHash $receipt $pinned
+        }
+        Assert-Rejected 'Envelope signature replayed as receipt' {
+            Confirm-EidTransferAcknowledgement $issuedOffer.Offer $envelopeHash $seal $sourcePin
+        }
+
+        $calls = [System.Collections.Generic.List[string]]::new()
+        $sealEnrollment = {
+            param($VerifiedKey)
+            $calls.Add('read')
+            if ($VerifiedKey -cne $key) { throw 'Export received the wrong key.' }
+            return ,$sealed
+        }
+        $openEnrollment = {
+            param([byte[]]$Ciphertext)
+            $calls.Add('open')
+            if ([Convert]::ToBase64String($Ciphertext) -cne [Convert]::ToBase64String($sealed)) {
+                throw 'Import received different bytes.'
+            }
+        }
+        Assert-Rejected 'Substituted key before export' {
+            Invoke-EidVerifiedTransferSeal $issuedOffer.Offer $issuedOffer.Signature (New-TestKeyText 2) $policy $pinned $stranger $sealEnrollment -Now $now
+        }
+        Assert-Rejected 'Incorrect source before import' {
+            Invoke-EidVerifiedTransferOpen $issuedOffer.Offer $sealed $seal $pinned $openEnrollment -Now $now
+        }
+        if ($calls.Count -ne 0) { throw 'A failed verification accessed the enrollment.' }
+        $envelope = Invoke-EidVerifiedTransferSeal $issuedOffer.Offer $issuedOffer.Signature $key $policy $pinned $stranger $sealEnrollment -Now $now
+        $openedHash = Invoke-EidVerifiedTransferOpen $issuedOffer.Offer $envelope.Sealed $envelope.Signature $sourcePin $openEnrollment -Now $now
+        if ($openedHash -cne $envelopeHash -or ($calls -join ',') -cne 'read,open') {
+            throw 'Verified source and destination did not receive the expected payload.'
+        }
+        Assert-Rejected 'Failed import cannot report success' {
+            Invoke-EidVerifiedTransferOpen $issuedOffer.Offer $sealed $seal $sourcePin { Write-Error 'Fixture write failed' } -Now $now
+        }
+    } finally { $sourcePin.Dispose() }
     $expected = "EID-TARGET-TRANSFER-OFFER-V1`n" +
         "attempt_id=$($policy.attempt_id)`nnonce=$($policy.nonce)`nsource_id=MC03-RCVNG-STTN`n" +
         "target_id=RUGGEDPC`nassignment_id=100`nsource_sid=$($policy.source_sid)`n" +
