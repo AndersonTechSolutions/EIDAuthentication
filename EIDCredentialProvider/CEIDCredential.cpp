@@ -773,9 +773,24 @@ HRESULT CEIDCredential::GetSerialization(
         {
             // First sign-in with this card: prove the PIN on the card BEFORE signing in with the typed
             // password. Otherwise a wrong PIN still signs in and the card is silently not enrolled.
-            if (!CStoredCredentialManager::Instance()->CheckCardPin(_pContainer->GetCertificate(), pwzPin))
+            // Only a check whose PIN reached the card can stop the sign-in; when the key could not be
+            // opened or matched (no PIN sent), enrollment goes on as before and the post-logon decrypt
+            // in CompletePending still decides.
+            PCCERT_CONTEXT pCheckCert = _pContainer->GetCertificate();
+            BOOL fPinPresented = FALSE;
+            BOOL fPinOk = pCheckCert && CStoredCredentialManager::Instance()->CheckCardPin(pCheckCert, pwzPin, &fPinPresented);
+            DWORD dwPinError = fPinOk ? 0 : GetLastError();
+            if (pCheckCert)
             {
-                DWORD dwError = GetLastError();
+                CertFreeCertificateContext(pCheckCert);
+            }
+            if (!fPinOk && !fPinPresented)
+            {
+                EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"PIN check before sign-in not possible (0x%08x): no PIN sent, enrollment continues", dwPinError);
+            }
+            if (!fPinOk && fPinPresented)
+            {
+                DWORD dwError = dwPinError;
                 NTSTATUS ntsStatus;
                 switch(dwError)
                 {
@@ -795,11 +810,20 @@ HRESULT CEIDCredential::GetSerialization(
                         break;
                 }
                 EIDAuditEvent(EVENTLOG_WARNING_TYPE, EID_EVENT_CARD_ENROLLED,
-                    L"Did not sign in or enroll the card %s: the card refused the PIN before sign-in (error 0x%08X).", _pContainer->GetUserNameW(), dwError);
+                    L"Did not sign in or enroll the card %s: the PIN check before sign-in failed (error 0x%08X%s).", _pContainer->GetUserNameW(), dwError,
+                    dwError == SCARD_W_WRONG_CHV ? L", wrong PIN" : (dwError == SCARD_W_CHV_BLOCKED ? L", PIN blocked" : L""));
                 FormatStatus(ntsStatus, (NTSTATUS) 0xFFFFFFFF, ppwszOptionalStatusText, pcpsiOptionalStatusIcon);
-                if (_pCredProvCredentialEvents)
+                // erase the rejected PIN itself, not only the field shown by LogonUI
+                pwzPin = NULL;
+                if (_rgFieldStrings[SFI_PIN])
                 {
-                    _pCredProvCredentialEvents->SetFieldString(this, SFI_PIN, L"");
+                    SecureZeroMemory(_rgFieldStrings[SFI_PIN], wcslen(_rgFieldStrings[SFI_PIN]) * sizeof(WCHAR));
+                    CoTaskMemFree(_rgFieldStrings[SFI_PIN]);
+                    _rgFieldStrings[SFI_PIN] = NULL;
+                }
+                if (SUCCEEDED(SHStrDupW(L"", &_rgFieldStrings[SFI_PIN])) && _pCredProvCredentialEvents)
+                {
+                    _pCredProvCredentialEvents->SetFieldString(this, SFI_PIN, _rgFieldStrings[SFI_PIN]);
                 }
                 *pcpgsr = CPGSR_NO_CREDENTIAL_FINISHED;
                 hr = S_OK;
