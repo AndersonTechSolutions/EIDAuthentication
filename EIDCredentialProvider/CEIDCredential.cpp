@@ -793,24 +793,7 @@ HRESULT CEIDCredential::GetSerialization(
             if (fPinRefused)
             {
                 DWORD dwError = dwPinError;
-                NTSTATUS ntsStatus;
-                switch(dwError)
-                {
-                    case SCARD_W_WRONG_CHV:
-                        ntsStatus = STATUS_SMARTCARD_WRONG_PIN;
-                        break;
-                    case SCARD_W_CHV_BLOCKED:
-                        ntsStatus = STATUS_SMARTCARD_CARD_BLOCKED;
-                        break;
-                    case NTE_BAD_KEYSET_PARAM:
-                    case NTE_BAD_PUBLIC_KEY:
-                    case NTE_BAD_KEYSET:
-                        ntsStatus = STATUS_SMARTCARD_NO_KEYSET;
-                        break;
-                    default:
-                        ntsStatus = STATUS_SMARTCARD_IO_ERROR;
-                        break;
-                }
+                NTSTATUS ntsStatus = (dwError == SCARD_W_CHV_BLOCKED) ? STATUS_SMARTCARD_CARD_BLOCKED : STATUS_SMARTCARD_WRONG_PIN;
                 EIDAuditEvent(EVENTLOG_WARNING_TYPE, EID_EVENT_CARD_ENROLLED,
                     L"Did not sign in or enroll the card %s: the PIN check before sign-in failed (error 0x%08X%s).", _pContainer->GetUserNameW(), dwError,
                     dwError == SCARD_W_WRONG_CHV ? L", wrong PIN" : (dwError == SCARD_W_CHV_BLOCKED ? L", PIN blocked" : L""));

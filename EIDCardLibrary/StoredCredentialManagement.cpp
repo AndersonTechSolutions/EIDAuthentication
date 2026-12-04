@@ -1006,7 +1006,8 @@ NTSTATUS CompletePrimaryCredential(__in PLSA_UNICODE_STRING AuthenticatingAuthor
 // Prove the PIN on the card before anything else uses it (first sign-in with a card): open the private
 // key of THIS certificate (its own container, never a default one), check that the key is the
 // certificate's key, then present the PIN and sign a fixed message once. *pfPinPresented tells whether
-// the PIN reached the card: when FALSE nothing was proven and no PIN try was spent. Setting the PIN alone proves nothing for some PIV
+// the PIN was submitted to the provider (set just before the submission; it does not prove the card
+// received it): when FALSE nothing was proven and no PIN try was spent. Setting the PIN alone proves nothing for some PIV
 // stacks (see MISTAKES.md), the signature does. Any failure before the PIN is presented spends no PIN
 // try. GetLastError() is the card's answer on failure (SCARD_W_WRONG_CHV, SCARD_W_CHV_BLOCKED, ...).
 // Nothing is stored.
