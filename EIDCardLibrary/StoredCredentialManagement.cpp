@@ -1003,6 +1003,127 @@ NTSTATUS CompletePrimaryCredential(__in PLSA_UNICODE_STRING AuthenticatingAuthor
 	return STATUS_SUCCESS;	
 }
 
+// Prove the PIN on the card before anything else uses it (first sign-in with a card): present the PIN
+// and sign a fixed hash with the certificate's private key. Setting the PIN alone proves nothing for
+// some PIV stacks (see MISTAKES.md), the signature does. GetLastError() is the card's answer on
+// failure (SCARD_W_WRONG_CHV, SCARD_W_CHV_BLOCKED, ...). Nothing is stored.
+BOOL CStoredCredentialManager::CheckCardPin(__in PCCERT_CONTEXT pCertContext, __in PWSTR Pin)
+{
+	BOOL fReturn = FALSE;
+	HCRYPTPROV hProv = NULL;
+	DWORD dwKeySpec = 0;
+	BOOL fCallerFreeProv = FALSE;
+	HCRYPTHASH hHash = NULL;
+	LPSTR pbPin = NULL;
+	DWORD dwPinLen = 0;
+	DWORD dwSize = 0;
+	DWORD dwError = 0;
+	PBYTE pbSignature = NULL;
+	PCRYPT_KEY_PROV_INFO pProvInfo = NULL;
+	static const BYTE rgbDigest[20] = {0x45,0x49,0x44,0x20,0x50,0x49,0x4E,0x20,0x63,0x68,0x65,0x63,0x6B,0x20,0x76,0x31,0x00,0x00,0x00,0x01};
+	EIDCardLibraryTrace(WINEVENT_LEVEL_VERBOSE,L"Enter");
+	__try
+	{
+		if (!pCertContext || !Pin || !Pin[0])
+		{
+			dwError = ERROR_INVALID_PARAMETER;
+			__leave;
+		}
+		if (!CertGetCertificateContextProperty(pCertContext, CERT_KEY_PROV_INFO_PROP_ID, NULL, &dwSize))
+		{
+			dwError = GetLastError();
+			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by CertGetCertificateContextProperty", dwError);
+			__leave;
+		}
+		pProvInfo = (PCRYPT_KEY_PROV_INFO) EIDAlloc(dwSize);
+		if (!pProvInfo)
+		{
+			dwError = ERROR_OUTOFMEMORY;
+			__leave;
+		}
+		if (!CertGetCertificateContextProperty(pCertContext, CERT_KEY_PROV_INFO_PROP_ID, pProvInfo, &dwSize))
+		{
+			dwError = GetLastError();
+			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by CertGetCertificateContextProperty", dwError);
+			__leave;
+		}
+		dwKeySpec = pProvInfo->dwKeySpec;
+		if (!CryptAcquireCertificatePrivateKey(pCertContext,CRYPT_ACQUIRE_SILENT_FLAG | CRYPT_ACQUIRE_USE_PROV_INFO_FLAG,NULL,&hProv,&dwKeySpec,&fCallerFreeProv))
+		{
+			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by CryptAcquireCertificatePrivateKey, PIV fallback", GetLastError());
+			if (!CryptAcquireContext(&hProv, NULL, pProvInfo->pwszProvName, pProvInfo->dwProvType, CRYPT_SILENT))
+			{
+				dwError = GetLastError();
+				EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by CryptAcquireContext", dwError);
+				__leave;
+			}
+			fCallerFreeProv = TRUE;
+		}
+		dwPinLen = (DWORD) (wcslen(Pin) + sizeof(CHAR));
+		pbPin = (LPSTR) EIDAlloc(dwPinLen);
+		if (!pbPin)
+		{
+			dwError = ERROR_OUTOFMEMORY;
+			__leave;
+		}
+		if (!WideCharToMultiByte(CP_ACP, 0, Pin, -1, pbPin, dwPinLen, NULL, NULL))
+		{
+			dwError = GetLastError();
+			__leave;
+		}
+		if (!CryptSetProvParam(hProv, (dwKeySpec == AT_KEYEXCHANGE?PP_KEYEXCHANGE_PIN:PP_SIGNATURE_PIN), (PBYTE) pbPin , 0))
+		{
+			dwError = GetLastError();
+			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by CryptSetProvParam - correct PIN ?", dwError);
+			__leave;
+		}
+		if (!CryptCreateHash(hProv, CALG_SHA1, NULL, 0, &hHash) || !CryptSetHashParam(hHash, HP_HASHVAL, (PBYTE) rgbDigest, 0))
+		{
+			dwError = GetLastError();
+			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x preparing the PIN check hash", dwError);
+			__leave;
+		}
+		dwSize = 0;
+		if (!CryptSignHash(hHash, dwKeySpec, NULL, 0, NULL, &dwSize))
+		{
+			dwError = GetLastError();
+			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by CryptSignHash (size)", dwError);
+			__leave;
+		}
+		pbSignature = (PBYTE) EIDAlloc(dwSize);
+		if (!pbSignature)
+		{
+			dwError = ERROR_OUTOFMEMORY;
+			__leave;
+		}
+		if (!CryptSignHash(hHash, dwKeySpec, NULL, 0, pbSignature, &dwSize))
+		{
+			dwError = GetLastError();
+			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by CryptSignHash - correct PIN ?", dwError);
+			__leave;
+		}
+		fReturn = TRUE;
+	}
+	__finally
+	{
+		if (pbSignature)
+			EIDFree(pbSignature);
+		if (pbPin)
+		{
+			SecureZeroMemory(pbPin, dwPinLen);
+			EIDFree(pbPin);
+		}
+		if (hHash)
+			CryptDestroyHash(hHash);
+		if (fCallerFreeProv && hProv)
+			CryptReleaseContext(hProv,0);
+		if (pProvInfo)
+			EIDFree(pProvInfo);
+	}
+	SetLastError(dwError);
+	return fReturn;
+}
+
 BOOL CStoredCredentialManager::GetResponseFromChallenge(__in PBYTE pChallenge, __in DWORD dwChallengeSize,__in DWORD dwChallengeType, __in PCCERT_CONTEXT pCertContext, __in PWSTR Pin, __out PBYTE *pSymetricKey, __out DWORD *usSize)
 {
 	switch(dwChallengeType)

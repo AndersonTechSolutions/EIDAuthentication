@@ -771,6 +771,40 @@ HRESULT CEIDCredential::GetSerialization(
 
         if (_eMode == EidTileEnroll)
         {
+            // First sign-in with this card: prove the PIN on the card BEFORE signing in with the typed
+            // password. Otherwise a wrong PIN still signs in and the card is silently not enrolled.
+            if (!CStoredCredentialManager::Instance()->CheckCardPin(_pContainer->GetCertificate(), pwzPin))
+            {
+                DWORD dwError = GetLastError();
+                NTSTATUS ntsStatus;
+                switch(dwError)
+                {
+                    case SCARD_W_WRONG_CHV:
+                        ntsStatus = STATUS_SMARTCARD_WRONG_PIN;
+                        break;
+                    case SCARD_W_CHV_BLOCKED:
+                        ntsStatus = STATUS_SMARTCARD_CARD_BLOCKED;
+                        break;
+                    case NTE_BAD_KEYSET_PARAM:
+                    case NTE_BAD_PUBLIC_KEY:
+                    case NTE_BAD_KEYSET:
+                        ntsStatus = STATUS_SMARTCARD_NO_KEYSET;
+                        break;
+                    default:
+                        ntsStatus = STATUS_SMARTCARD_IO_ERROR;
+                        break;
+                }
+                EIDAuditEvent(EVENTLOG_WARNING_TYPE, EID_EVENT_CARD_ENROLLED,
+                    L"Did not sign in or enroll the card %s: the card refused the PIN before sign-in (error 0x%08X).", _pContainer->GetUserNameW(), dwError);
+                FormatStatus(ntsStatus, (NTSTATUS) 0xFFFFFFFF, ppwszOptionalStatusText, pcpsiOptionalStatusIcon);
+                if (_pCredProvCredentialEvents)
+                {
+                    _pCredProvCredentialEvents->SetFieldString(this, SFI_PIN, L"");
+                }
+                *pcpgsr = CPGSR_NO_CREDENTIAL_FINISHED;
+                hr = S_OK;
+                __leave;
+            }
             // "COMPUTER\\user" or ".\\user" : local accounts only
             PWSTR szAccount = wcsrchr(_rgFieldStrings[SFI_ACCOUNT], L'\\');
             hr = SHStrDupW(szAccount ? szAccount + 1 : _rgFieldStrings[SFI_ACCOUNT], &pwzAccount);
