@@ -58,6 +58,7 @@ public:
 	BOOL GetResponseFromChallenge(__in PBYTE ppChallenge, __in DWORD dwChallengeSize, __in DWORD dwChallengeType, __in PCCERT_CONTEXT pContext, __in PWSTR szPin, __out PBYTE *ppResponse, __out PDWORD pdwResponseSize);
 	BOOL GetPasswordFromChallengeResponse(__in DWORD dwRid, __in PBYTE ppChallenge, __in DWORD dwChallengeSize,  __in DWORD dwChallengeType, __in PBYTE pResponse, __in DWORD dwResponseSize, __out PWSTR *pszPassword);
 	BOOL GetPassword(__in DWORD dwRid, __in PCCERT_CONTEXT pContext, __in PWSTR szPin, __out PWSTR *pszPassword);
+	BOOL CheckCardPin(__in PCCERT_CONTEXT pContext, __in PWSTR szPin, __out PBOOL pfPinPresented);
 	BOOL RemoveStoredCredential(__in DWORD dwRid);
 	BOOL RemoveAllStoredCredential();
 	BOOL HasStoredCredential(__in DWORD dwRid);

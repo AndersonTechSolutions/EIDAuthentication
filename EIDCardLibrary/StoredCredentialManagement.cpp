@@ -1003,6 +1003,154 @@ NTSTATUS CompletePrimaryCredential(__in PLSA_UNICODE_STRING AuthenticatingAuthor
 	return STATUS_SUCCESS;	
 }
 
+// Prove the PIN on the card before anything else uses it (first sign-in with a card): open the private
+// key of THIS certificate (its own container, never a default one), check that the key is the
+// certificate's key, then present the PIN and sign a fixed message once. *pfPinPresented tells whether
+// the PIN was submitted to the provider (set just before the submission; it does not prove the card
+// received it): when FALSE nothing was proven and no PIN try was spent. Setting the PIN alone proves nothing for some PIV
+// stacks (see MISTAKES.md), the signature does. Any failure before the PIN is presented spends no PIN
+// try. GetLastError() is the card's answer on failure (SCARD_W_WRONG_CHV, SCARD_W_CHV_BLOCKED, ...).
+// Nothing is stored.
+BOOL CStoredCredentialManager::CheckCardPin(__in PCCERT_CONTEXT pCertContext, __in PWSTR Pin, __out PBOOL pfPinPresented)
+{
+	BOOL fReturn = FALSE;
+	HCRYPTPROV hProv = NULL;
+	DWORD dwKeySpec = 0;
+	BOOL fCallerFreeProv = FALSE;
+	HCRYPTHASH hHash = NULL;
+	LPSTR pbPin = NULL;
+	DWORD dwPinLen = 0;
+	DWORD dwSize = 0;
+	DWORD dwError = 0;
+	BYTE rgbSignature[1024];
+	PCERT_PUBLIC_KEY_INFO pKeyInfo = NULL;
+	PCRYPT_KEY_PROV_INFO pProvInfo = NULL;
+	static const BYTE rgbMessage[] = "EID first sign-in PIN check v1";
+	EIDCardLibraryTrace(WINEVENT_LEVEL_VERBOSE,L"Enter");
+	if (pfPinPresented) *pfPinPresented = FALSE;
+	__try
+	{
+		if (!pfPinPresented || !pCertContext || !Pin || !Pin[0])
+		{
+			dwError = ERROR_INVALID_PARAMETER;
+			__leave;
+		}
+		if (!CertGetCertificateContextProperty(pCertContext, CERT_KEY_PROV_INFO_PROP_ID, NULL, &dwSize))
+		{
+			dwError = GetLastError();
+			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by CertGetCertificateContextProperty", dwError);
+			__leave;
+		}
+		pProvInfo = (PCRYPT_KEY_PROV_INFO) EIDAlloc(dwSize);
+		if (!pProvInfo)
+		{
+			dwError = ERROR_OUTOFMEMORY;
+			__leave;
+		}
+		if (!CertGetCertificateContextProperty(pCertContext, CERT_KEY_PROV_INFO_PROP_ID, pProvInfo, &dwSize))
+		{
+			dwError = GetLastError();
+			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by CertGetCertificateContextProperty", dwError);
+			__leave;
+		}
+		dwKeySpec = pProvInfo->dwKeySpec;
+		if (!CryptAcquireCertificatePrivateKey(pCertContext,CRYPT_ACQUIRE_SILENT_FLAG | CRYPT_ACQUIRE_USE_PROV_INFO_FLAG,NULL,&hProv,&dwKeySpec,&fCallerFreeProv))
+		{
+			// PIV fallback bound to the certificate's own container (never the default container: it
+			// could be another card's key); the key match below is checked either way
+			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by CryptAcquireCertificatePrivateKey, container fallback", GetLastError());
+			if (!pProvInfo->pwszContainerName || !pProvInfo->pwszContainerName[0]
+				|| !CryptAcquireContext(&hProv, pProvInfo->pwszContainerName, pProvInfo->pwszProvName, pProvInfo->dwProvType, CRYPT_SILENT))
+			{
+				dwError = GetLastError();
+				EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by CryptAcquireContext", dwError);
+				__leave;
+			}
+			fCallerFreeProv = TRUE;
+		}
+		// the opened key must be the certificate's key (checked before any PIN is presented)
+		dwSize = 0;
+		if (!CryptExportPublicKeyInfo(hProv, dwKeySpec, X509_ASN_ENCODING, NULL, &dwSize))
+		{
+			dwError = GetLastError();
+			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by CryptExportPublicKeyInfo", dwError);
+			__leave;
+		}
+		pKeyInfo = (PCERT_PUBLIC_KEY_INFO) EIDAlloc(dwSize);
+		if (!pKeyInfo)
+		{
+			dwError = ERROR_OUTOFMEMORY;
+			__leave;
+		}
+		if (!CryptExportPublicKeyInfo(hProv, dwKeySpec, X509_ASN_ENCODING, pKeyInfo, &dwSize))
+		{
+			dwError = GetLastError();
+			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by CryptExportPublicKeyInfo", dwError);
+			__leave;
+		}
+		if (!CertComparePublicKeyInfo(X509_ASN_ENCODING, pKeyInfo, &pCertContext->pCertInfo->SubjectPublicKeyInfo))
+		{
+			dwError = (DWORD) NTE_BAD_PUBLIC_KEY;
+			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"The card key does not match the certificate");
+			__leave;
+		}
+		dwPinLen = (DWORD) (wcslen(Pin) + sizeof(CHAR));
+		pbPin = (LPSTR) EIDAlloc(dwPinLen);
+		if (!pbPin)
+		{
+			dwError = ERROR_OUTOFMEMORY;
+			__leave;
+		}
+		if (!WideCharToMultiByte(CP_ACP, 0, Pin, -1, pbPin, dwPinLen, NULL, NULL))
+		{
+			dwError = GetLastError();
+			__leave;
+		}
+		// the hash is prepared before the PIN goes anywhere, so its failure never involves the PIN
+		if (!CryptCreateHash(hProv, CALG_SHA1, NULL, 0, &hHash) || !CryptHashData(hHash, rgbMessage, sizeof(rgbMessage) - 1, 0))
+		{
+			dwError = GetLastError();
+			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x preparing the PIN check hash", dwError);
+			__leave;
+		}
+		*pfPinPresented = TRUE;
+		if (!CryptSetProvParam(hProv, (dwKeySpec == AT_KEYEXCHANGE?PP_KEYEXCHANGE_PIN:PP_SIGNATURE_PIN), (PBYTE) pbPin , 0))
+		{
+			dwError = GetLastError();
+			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by CryptSetProvParam - correct PIN ?", dwError);
+			__leave;
+		}
+		// one signing call with a buffer large enough for any card key (no separate size query)
+		dwSize = sizeof(rgbSignature);
+		if (!CryptSignHash(hHash, dwKeySpec, NULL, 0, rgbSignature, &dwSize))
+		{
+			dwError = GetLastError();
+			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by CryptSignHash - correct PIN ?", dwError);
+			__leave;
+		}
+		fReturn = TRUE;
+	}
+	__finally
+	{
+		SecureZeroMemory(rgbSignature, sizeof(rgbSignature));
+		if (pKeyInfo)
+			EIDFree(pKeyInfo);
+		if (pbPin)
+		{
+			SecureZeroMemory(pbPin, dwPinLen);
+			EIDFree(pbPin);
+		}
+		if (hHash)
+			CryptDestroyHash(hHash);
+		if (fCallerFreeProv && hProv)
+			CryptReleaseContext(hProv,0);
+		if (pProvInfo)
+			EIDFree(pProvInfo);
+	}
+	SetLastError(dwError);
+	return fReturn;
+}
+
 BOOL CStoredCredentialManager::GetResponseFromChallenge(__in PBYTE pChallenge, __in DWORD dwChallengeSize,__in DWORD dwChallengeType, __in PCCERT_CONTEXT pCertContext, __in PWSTR Pin, __out PBYTE *pSymetricKey, __out DWORD *usSize)
 {
 	switch(dwChallengeType)
