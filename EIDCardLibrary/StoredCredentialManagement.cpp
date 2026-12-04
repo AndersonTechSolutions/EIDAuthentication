@@ -1105,17 +1105,18 @@ BOOL CStoredCredentialManager::CheckCardPin(__in PCCERT_CONTEXT pCertContext, __
 			dwError = GetLastError();
 			__leave;
 		}
+		// the hash is prepared before the PIN goes anywhere, so its failure never involves the PIN
+		if (!CryptCreateHash(hProv, CALG_SHA1, NULL, 0, &hHash) || !CryptHashData(hHash, rgbMessage, sizeof(rgbMessage) - 1, 0))
+		{
+			dwError = GetLastError();
+			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x preparing the PIN check hash", dwError);
+			__leave;
+		}
 		*pfPinPresented = TRUE;
 		if (!CryptSetProvParam(hProv, (dwKeySpec == AT_KEYEXCHANGE?PP_KEYEXCHANGE_PIN:PP_SIGNATURE_PIN), (PBYTE) pbPin , 0))
 		{
 			dwError = GetLastError();
 			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by CryptSetProvParam - correct PIN ?", dwError);
-			__leave;
-		}
-		if (!CryptCreateHash(hProv, CALG_SHA1, NULL, 0, &hHash) || !CryptHashData(hHash, rgbMessage, sizeof(rgbMessage) - 1, 0))
-		{
-			dwError = GetLastError();
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x preparing the PIN check hash", dwError);
 			__leave;
 		}
 		// one signing call with a buffer large enough for any card key (no separate size query)

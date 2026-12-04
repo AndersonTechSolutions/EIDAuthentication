@@ -239,8 +239,8 @@ VOID CEIDCredential::CompletePending()
 				L"Unable to enroll the card %s for %s: error 0x%08X.", _pContainer->GetUserNameW(), _szPendingAccount, GetLastError());
 			return;
 		}
-		// the PIN was not checked before (the PIV cards are not checked by the minidriver test) :
-		// decrypting the stored password proves both the card and the PIN
+		// GetSerialization stopped an explicitly refused PIN before the logon; decrypting the stored
+		// password here still proves that the stored credential works with this card and PIN
 		if (!manager->GetPassword(dwRid, pCertContext, _szPendingPin, &szCheck))
 		{
 			DWORD dwError = GetLastError();
@@ -773,9 +773,10 @@ HRESULT CEIDCredential::GetSerialization(
         {
             // First sign-in with this card: prove the PIN on the card BEFORE signing in with the typed
             // password. Otherwise a wrong PIN still signs in and the card is silently not enrolled.
-            // Only a check whose PIN reached the card can stop the sign-in; when the key could not be
-            // opened or matched (no PIN sent), enrollment goes on as before and the post-logon decrypt
-            // in CompletePending still decides.
+            // Only the card's explicit answer "wrong PIN" or "PIN blocked" stops the sign-in (and the
+            // PIN is then never presented again). Any other outcome (key not opened or not matching,
+            // provider or hash failure) proves nothing: enrollment goes on as before and the post-logon
+            // decrypt in CompletePending still decides.
             PCCERT_CONTEXT pCheckCert = _pContainer->GetCertificate();
             BOOL fPinPresented = FALSE;
             BOOL fPinOk = pCheckCert && CStoredCredentialManager::Instance()->CheckCardPin(pCheckCert, pwzPin, &fPinPresented);
@@ -784,11 +785,12 @@ HRESULT CEIDCredential::GetSerialization(
             {
                 CertFreeCertificateContext(pCheckCert);
             }
-            if (!fPinOk && !fPinPresented)
+            BOOL fPinRefused = !fPinOk && fPinPresented && (dwPinError == SCARD_W_WRONG_CHV || dwPinError == SCARD_W_CHV_BLOCKED);
+            if (!fPinOk && !fPinRefused)
             {
-                EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"PIN check before sign-in not possible (0x%08x): no PIN sent, enrollment continues", dwPinError);
+                EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"PIN check before sign-in inconclusive (0x%08x, PIN sent: %d): enrollment continues", dwPinError, fPinPresented);
             }
-            if (!fPinOk && fPinPresented)
+            if (fPinRefused)
             {
                 DWORD dwError = dwPinError;
                 NTSTATUS ntsStatus;
