@@ -21,11 +21,24 @@ namespace Ats.BadgeTransfer
 
         private EndpointRequest() { }
 
+        public const string SourceStation = "SHIPPINGSTATION";
+        public const string DefaultTargetStation = "WIPESTATION";
+
+        public static bool IsSupportedTarget(string target)
+        {
+            return target == DefaultTargetStation || target == "MC03-RCVNG-STTN";
+        }
+
         public static EndpointRequest Parse(byte[] frame, string station, long approvedAssignmentId)
+        {
+            return Parse(frame, station, approvedAssignmentId, DefaultTargetStation);
+        }
+
+        public static EndpointRequest Parse(byte[] frame, string station, long approvedAssignmentId, string approvedTarget)
         {
             if (frame == null || frame.Length == 0 || frame.Length > TransferFrame.MaxLength)
                 throw new InvalidDataException("Invalid badge request length.");
-            if (station != "SHIPPINGSTATION" && station != "WIPESTATION")
+            if (!IsSupportedTarget(approvedTarget) || (station != SourceStation && station != approvedTarget))
                 throw new InvalidDataException("Station has no approved badge route.");
 
             var fields = ReadFields(frame);
@@ -43,13 +56,13 @@ namespace Ats.BadgeTransfer
                 case "readiness":
                 case "begin":
                 case "seal":
-                    if (station != "SHIPPINGSTATION")
+                    if (station != SourceStation)
                         throw new InvalidDataException("Badge operation denied for this station.");
                     break;
                 case "issue_offer":
                 case "import":
                 case "receipt":
-                    if (station != "WIPESTATION")
+                    if (station != approvedTarget)
                         throw new InvalidDataException("Badge operation denied for this station.");
                     break;
                 default:

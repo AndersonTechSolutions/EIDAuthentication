@@ -9,7 +9,8 @@ $compiler = Join-Path $env:windir 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) { throw 'The 64-bit Windows C# compiler is required.' }
 $null = New-Item -ItemType Directory -Path $output
 
-$sources = @('EndpointService.cs','EndpointPipe.cs','EndpointRequest.cs','BoundEnrollmentStorage.cs','EnrollmentCopy.cs') |
+$sources = @('EndpointService.cs','EndpointProcessJob.cs','EndpointPipe.cs','EndpointRequest.cs',
+    'BoundEnrollmentStorage.cs','EnrollmentCopy.cs','RecipientKeyMaintenance.cs') |
     ForEach-Object { Join-Path $PSScriptRoot $_ }
 $service = Join-Path $output 'ats-badge-transfer-service.exe'
 $references = '/reference:System.ServiceProcess.dll','/reference:System.Runtime.Serialization.dll','/reference:System.Xml.dll'
@@ -20,7 +21,9 @@ $null = & (Join-Path $PSScriptRoot 'Build-SshBridge.ps1') -OutputPath (Join-Path
 foreach ($name in 'EidStationSigningKey.psm1','EidTransferOffer.psm1','EidTransferJournal.psm1') {
     Copy-Item -LiteralPath (Join-Path $tools $name) -Destination $output
 }
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Invoke-StationTransfer.ps1') -Destination $output
+foreach ($name in 'Invoke-StationTransfer.ps1','Assert-TransferStorageProtected.ps1') {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $output
+}
 
 # Reuse the reviewed v0.4.1 crypto implementation. Extract only its three
 # functions at build time; the service never executes the legacy admin CLI.

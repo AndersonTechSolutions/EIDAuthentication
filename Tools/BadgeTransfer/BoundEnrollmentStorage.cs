@@ -21,6 +21,16 @@ namespace Ats.BadgeTransfer
         private const uint NormalAccount = 0x0200;
         private static readonly SecurityIdentifier SystemSid =
             new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+        private const string WorkPrefix = "ATS-BadgeTransfer-";
+        private const string CopyName = "enrollment.eidcard";
+        private static string WorkRoot
+        {
+            get
+            {
+                return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                    @"ATS\BadgeTransfer\state");
+            }
+        }
 
         private enum NativeOperation { Readiness, Export, Import }
 
@@ -57,7 +67,7 @@ namespace Ats.BadgeTransfer
                 throw new ArgumentNullException("sealForVerifiedRecipient");
             cancel.ThrowIfCancellationRequested();
             string directory = NewPrivateDirectory();
-            string copyFile = Path.Combine(directory, "enrollment.eidcard");
+            string copyFile = Path.Combine(directory, CopyName);
             byte[] copy = null;
             try
             {
@@ -78,7 +88,7 @@ namespace Ats.BadgeTransfer
             finally
             {
                 if (copy != null) Array.Clear(copy, 0, copy.Length);
-                RemovePrivateDirectory(directory, copyFile);
+                RemoveWorkDirectory(directory, SystemSid);
             }
         }
 
@@ -94,7 +104,7 @@ namespace Ats.BadgeTransfer
                 RequireLocalAccount(targetAccount, targetSid);
                 cancel.ThrowIfCancellationRequested();
                 directory = NewPrivateDirectory();
-                copyFile = Path.Combine(directory, "enrollment.eidcard");
+                copyFile = Path.Combine(directory, CopyName);
                 string outcomeFile = Path.Combine(directory, "outcome.txt");
                 using (var file = new FileStream(copyFile, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                     file.Write(decryptedCopy, 0, decryptedCopy.Length);
@@ -108,7 +118,7 @@ namespace Ats.BadgeTransfer
             finally
             {
                 if (decryptedCopy != null) Array.Clear(decryptedCopy, 0, decryptedCopy.Length);
-                if (directory != null) RemovePrivateDirectory(directory, copyFile);
+                if (directory != null) RemoveWorkDirectory(directory, SystemSid);
             }
         }
 
@@ -126,7 +136,7 @@ namespace Ats.BadgeTransfer
                     NumberStyles.None, CultureInfo.InvariantCulture);
                 return IsReady(Encoding.UTF8.GetString(ReadBoundedFile(output, 65536)), account, rid);
             }
-            finally { RemovePrivateDirectory(directory, null); }
+            finally { RemoveWorkDirectory(directory, SystemSid); }
         }
 
         internal static bool IsReady(string status, string account, uint rid)
@@ -164,8 +174,8 @@ namespace Ats.BadgeTransfer
 
         private static string NewPrivateDirectory()
         {
-            string path = Path.Combine(Path.GetDirectoryName(Environment.SystemDirectory), "Temp",
-                "ATS-BadgeTransfer-" + Guid.NewGuid().ToString("N"));
+            RequireWorkRoot(WorkRoot);
+            string path = Path.Combine(WorkRoot, WorkPrefix + Guid.NewGuid().ToString("N"));
             var security = new DirectorySecurity();
             security.SetOwner(SystemSid);
             security.SetAccessRuleProtection(true, false);
@@ -199,26 +209,70 @@ namespace Ats.BadgeTransfer
             }
         }
 
-        private static void RemovePrivateDirectory(string directory, string copy)
+        internal static void RecoverInterruptedWork()
         {
-            // The Windows DLL requires a file. Best-effort overwrite on its
-            // protected volume, then remove it. Do not claim secure erasure.
-            try
+            RequireSystem();
+            CleanWorkDirectories(WorkRoot, SystemSid);
+        }
+
+        private static void RequireWorkRoot(string root)
+        {
+            const FileAttributes mask = FileAttributes.Directory | FileAttributes.ReparsePoint;
+            if ((File.GetAttributes(root) & mask) != FileAttributes.Directory)
+                throw new IOException("Enrollment work requires the protected state directory.");
+        }
+
+        internal static void CleanWorkDirectories(string root, SecurityIdentifier owner)
+        {
+            RequireWorkRoot(root);
+            foreach (string path in Directory.EnumerateFileSystemEntries(root, WorkPrefix + "*"))
             {
-                if (copy != null && File.Exists(copy) && (File.GetAttributes(copy) & FileAttributes.ReparsePoint) == 0)
-                {
-                    using (var file = new FileStream(copy, FileMode.Open, FileAccess.Write, FileShare.None))
-                    {
-                        if (file.Length <= EnrollmentCopy.MaxLength)
-                        {
-                            byte[] zeros = new byte[file.Length];
-                            file.Write(zeros, 0, zeros.Length);
-                            file.Flush(true);
-                        }
-                    }
-                }
+                string name = Path.GetFileName(path);
+                Guid id;
+                if (name.StartsWith(WorkPrefix, StringComparison.Ordinal)
+                    && Guid.TryParseExact(name.Substring(WorkPrefix.Length), "N", out id))
+                    RemoveWorkDirectory(path, owner);
             }
-            finally { Directory.Delete(directory, true); }
+        }
+
+        private static void RemoveWorkDirectory(string directory, SecurityIdentifier owner)
+        {
+            RequireWorkRoot(directory);
+            var folder = new DirectoryInfo(directory);
+            if (!owner.Equals(folder.GetAccessControl(AccessControlSections.Owner).GetOwner(typeof(SecurityIdentifier))))
+                throw new UnauthorizedAccessException("Unexpected enrollment workspace owner.");
+
+            string[] files = Directory.GetFileSystemEntries(directory);
+            foreach (string path in files)
+            {
+                string name = Path.GetFileName(path);
+                if ((name != CopyName && name != "outcome.txt" && name != "readiness.txt")
+                    || (File.GetAttributes(path) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+                    throw new IOException("Unexpected enrollment workspace entry.");
+            }
+            foreach (string path in files)
+            {
+                try
+                {
+                    if (Path.GetFileName(path) == CopyName)
+                        OverwriteEnrollmentCopy(path);
+                }
+                finally { File.Delete(path); }
+            }
+            Directory.Delete(directory);
+        }
+
+        private static void OverwriteEnrollmentCopy(string path)
+        {
+            // Best effort on the underlying storage. BitLocker protects offline copies.
+            using (var file = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.None))
+            {
+                if (file.Length > EnrollmentCopy.MaxLength)
+                    return;
+                byte[] zeros = new byte[file.Length];
+                file.Write(zeros, 0, zeros.Length);
+                file.Flush(true);
+            }
         }
 
         private static async Task RunNativeAsync(NativeOperation operation, string account, string input, string output,

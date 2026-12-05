@@ -9,6 +9,7 @@ Import-Module (Join-Path $PSScriptRoot 'EidStationSigningKey.psm1') -Force
 Import-Module (Join-Path $PSScriptRoot 'EidTransferOffer.psm1') -Force
 Import-Module (Join-Path $PSScriptRoot 'EidTransferJournal.psm1') -Force
 . (Join-Path $PSScriptRoot 'EnvelopeFunctions.ps1')
+. (Join-Path $PSScriptRoot 'Assert-TransferStorageProtected.ps1')
 
 $inputStream = [Console]::OpenStandardInput()
 $outputStream = [Console]::OpenStandardOutput()
@@ -50,7 +51,7 @@ function Get-AttemptContext([string]$Id, [string]$Nonce) {
         attempt_id = $Id
         nonce = $Nonce
         source_id = 'SHIPPINGSTATION'
-        target_id = 'WIPESTATION'
+        target_id = $targetStation
         assignment_id = $policy.AssignmentId.ToString([Globalization.CultureInfo]::InvariantCulture)
         source_sid = [string]$policy.Source.Sid
         target_sid = [string]$policy.Target.Sid
@@ -97,7 +98,8 @@ function Remove-Recipient([string]$Id) {
         $key = [Security.Cryptography.CngKey]::Open($name, $cryptoProvider, $machine)
         try { $key.Delete() } finally { $key.Dispose() }
     }
-    Remove-Item -LiteralPath (Join-Path $recipientStore $Id) -Force -ErrorAction SilentlyContinue
+    $reg = Join-Path $recipientStore $Id
+    if (Test-Path -LiteralPath $reg) { Remove-Item -LiteralPath $reg -Force }
 }
 
 function New-RecipientOffer($Context, $SigningKey) {
@@ -108,22 +110,34 @@ function New-RecipientOffer($Context, $SigningKey) {
     $parameters.KeyUsage = [Security.Cryptography.CngKeyUsages]::Decryption
     $parameters.Parameters.Add([Security.Cryptography.CngProperty]::new('Length',
         [BitConverter]::GetBytes([int]3072), [Security.Cryptography.CngPropertyOptions]::None))
-    $key = [Security.Cryptography.CngKey]::Create([Security.Cryptography.CngAlgorithm]::Rsa,
-        (Get-RecipientKeyName $Context.attempt_id), $parameters)
+    $name = Get-RecipientKeyName $Context.attempt_id
+    $reg = Join-Path $recipientStore $Context.attempt_id
+    $machine = [Security.Cryptography.CngKeyOpenOptions]::MachineKey
+    if ((Test-Path -LiteralPath $reg) -or [Security.Cryptography.CngKey]::Exists($name, $cryptoProvider, $machine)) {
+        throw 'The recipient identity already exists.'
+    }
+    $issuedAt = [DateTimeOffset]::FromUnixTimeSeconds([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
+    $record = New-Item -Path $reg
+    $key = $null
     try {
+        # Record the retirement deadline before creating a persistent CNG key.
+        $record.SetValue('CreatedUtc', $issuedAt.UtcDateTime.ToString('o', [Globalization.CultureInfo]::InvariantCulture))
+        $record.Flush()
+        $key = [Security.Cryptography.CngKey]::Create([Security.Cryptography.CngAlgorithm]::Rsa, $name, $parameters)
         $blob = $key.Export([Security.Cryptography.CngKeyBlobFormat]::GenericPublicBlob)
-        $reg = Join-Path $recipientStore $Context.attempt_id
-        New-Item -Path $reg -Force | Out-Null
-        Set-ItemProperty -Path $reg -Name CreatedUtc -Value ([DateTime]::UtcNow.ToString('o'))
-        Set-ItemProperty -Path $reg -Name Fingerprint -Value (Get-KeyFingerprint $blob)
-        $issued = New-EidSignedTransferOffer $Context ('EIDTKEY1:' + [Convert]::ToBase64String($blob)) $SigningKey
+        $record.SetValue('Fingerprint', (Get-KeyFingerprint $blob))
+        $record.Flush()
+        $issued = New-EidSignedTransferOffer $Context ('EIDTKEY1:' + [Convert]::ToBase64String($blob)) $SigningKey -Now $issuedAt
         Register-EidTransferAttempt $stateDir $issued.Offer
         return @{ offer = Encode-WireObject $issued }
     } catch {
-        $key.Dispose()
+        if ($null -ne $key) { $key.Dispose() }
         Remove-Recipient $Context.attempt_id
         throw
-    } finally { $key.Dispose() }
+    } finally {
+        if ($null -ne $key) { $key.Dispose() }
+        $record.Dispose()
+    }
 }
 
 function Proof-Digest([byte[]]$Bytes) {
@@ -133,6 +147,9 @@ function Proof-Digest([byte[]]$Bytes) {
 }
 
 function Invoke-ApprovedOperation($Request) {
+    if ($Request.Operation -cin 'readiness','begin','issue_offer','seal','import') {
+        Assert-TransferStorageProtected
+    }
     switch -CaseSensitive ($Request.Operation) {
         'readiness' {
             $ready = [Ats.BadgeTransfer.BoundEnrollmentStorage]::HasUsableEnrollmentAsync(
@@ -217,12 +234,15 @@ try {
     finally { $identity.Dispose() }
     $policy = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'station-policy.json')))
     $station = $env:COMPUTERNAME.ToUpperInvariant()
+    $targetField = $policy.PSObject.Properties['TargetStation']
+    $targetStation = if ($null -eq $targetField) { 'WIPESTATION' } else { $targetField.Value }
+    if (-not [Ats.BadgeTransfer.EndpointRequest]::IsSupportedTarget($targetStation)) { throw 'Target station is not supported.' }
     $expiry = [DateTimeOffset]::ParseExact($policy.ApprovedUntilUtc, 'o', [Globalization.CultureInfo]::InvariantCulture)
     if ($policy.Station -cne $station -or $expiry -le [DateTimeOffset]::UtcNow) { throw 'Station approval is missing or expired.' }
     $certificateHash = ConvertFrom-HexDigest $policy.BadgeSha256
     $request = [Ats.BadgeTransfer.EndpointRequest]::Parse(
         [Ats.BadgeTransfer.TransferFrame]::ReadAsync($inputStream, $cancel).GetAwaiter().GetResult(),
-        $station, [long]$policy.AssignmentId)
+        $station, [long]$policy.AssignmentId, $targetStation)
     $local = if ($station -ceq 'SHIPPINGSTATION') { $policy.Source } else { $policy.Target }
     $peer = if ($station -ceq 'SHIPPINGSTATION') { $policy.Target } else { $policy.Source }
     $localSigner = Open-EidStationSigningKey $station $local.KeyId $local.SignerSha256

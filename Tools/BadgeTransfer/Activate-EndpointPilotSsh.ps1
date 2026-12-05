@@ -1,7 +1,11 @@
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $station = $env:COMPUTERNAME.ToUpperInvariant()
-if ($station -cnotin 'SHIPPINGSTATION','WIPESTATION') { throw 'Station is outside the pilot.' }
+$target = Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\ATS\BadgeTransfer' -Name TargetStation -ErrorAction SilentlyContinue
+if ($null -eq $target) { $target = 'WIPESTATION' }
+if ($target -cnotin 'WIPESTATION','MC03-RCVNG-STTN' -or $station -cnotin 'SHIPPINGSTATION',$target) {
+    throw 'Station is outside the approved route.'
+}
 $root = Join-Path $env:ProgramData 'ATS\BadgeTransfer'
 $candidate = Join-Path $root 'sshd-candidate.conf'
 $backup = Join-Path $root 'sshd-before-pilot.conf'

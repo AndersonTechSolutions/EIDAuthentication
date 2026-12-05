@@ -59,6 +59,12 @@ namespace Ats.BadgeTransfer.Tests
                 + new string('a', 32) + "\",\"envelope\":\"YQ==\"}");
             if (EndpointRequest.Parse(import, "WIPESTATION", 42).Envelope != "YQ==")
                 throw new InvalidOperationException("Approved destination operation did not parse.");
+            if (EndpointRequest.Parse(import, "MC03-RCVNG-STTN", 42, "MC03-RCVNG-STTN").Envelope != "YQ==")
+                throw new InvalidOperationException("Approved MC03 operation did not parse.");
+            await Refuses<InvalidDataException>(() =>
+                Task.FromResult(EndpointRequest.Parse(import, "WIPESTATION", 42, "MC03-RCVNG-STTN")));
+            await Refuses<InvalidDataException>(() =>
+                Task.FromResult(EndpointRequest.Parse(import, "RUGGEDPC", 42, "RUGGEDPC")));
             await Refuses<InvalidDataException>(() =>
                 Task.FromResult(EndpointRequest.Parse(import, "SHIPPINGSTATION", 42)));
             uint pid = (uint)Process.GetCurrentProcess().Id;

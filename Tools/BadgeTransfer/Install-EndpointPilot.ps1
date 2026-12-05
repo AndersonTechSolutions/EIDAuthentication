@@ -8,9 +8,11 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $station = $env:COMPUTERNAME.ToUpperInvariant()
-if ($station -cnotin 'SHIPPINGSTATION','WIPESTATION') { throw 'This station is outside the pilot.' }
 $policy = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($PolicyFile))
-if ($policy.Station -cne $station -or [long]$policy.AssignmentId -lt 1) { throw 'Policy does not match this station.' }
+$targetField = $policy.PSObject.Properties['TargetStation']
+$target = if ($null -eq $targetField) { 'WIPESTATION' } else { $targetField.Value }
+if ($target -cnotin 'WIPESTATION','MC03-RCVNG-STTN' -or $station -cnotin 'SHIPPINGSTATION',$target -or
+    $policy.Station -cne $station -or [long]$policy.AssignmentId -lt 1) { throw 'Policy does not match this station.' }
 $publicKey = ([IO.File]::ReadAllText($AuthorizedPublicKeyFile)).Trim()
 if ($publicKey -cnotmatch '\Assh-ed25519 [A-Za-z0-9+/=]+ [a-z0-9-]+\z') { throw 'Invalid dedicated SSH key.' }
 $service = 'AtsBadgeTransfer'
@@ -44,7 +46,7 @@ function Grant-ReadExecute([string]$Path, $Sid) {
     Set-Acl -LiteralPath $Path -AclObject $acl
 }
 
-$files = 'Invoke-StationTransfer.ps1','EnvelopeFunctions.ps1','EidStationSigningKey.psm1',
+$files = 'Invoke-StationTransfer.ps1','Assert-TransferStorageProtected.ps1','EnvelopeFunctions.ps1','EidStationSigningKey.psm1',
     'EidTransferOffer.psm1','EidTransferJournal.psm1','ats-badge-transfer-service.exe','ats-badge-ssh-bridge.exe'
 foreach ($name in $files) {
     $file = Get-Item -LiteralPath (Join-Path $PackageDirectory $name)
@@ -52,6 +54,8 @@ foreach ($name in $files) {
         throw 'Unsafe endpoint package entry.'
     }
 }
+. (Join-Path $PackageDirectory 'Assert-TransferStorageProtected.ps1')
+Assert-TransferStorageProtected
 $sshd = Join-Path $env:windir 'System32\OpenSSH\sshd.exe'
 $liveConfig = Join-Path $env:ProgramData 'ssh\sshd_config'
 $current = [IO.File]::ReadAllText($liveConfig)
@@ -120,6 +124,7 @@ New-Item -Path "$registry\Recipient" -Force | Out-Null
 New-Item -Path "$registry\RecipientFixture" -Force | Out-Null
 Set-ItemProperty -Path $registry -Name SshCallerSid -Value $caller.SID.Value
 Set-ItemProperty -Path $registry -Name AssignmentId -Value ([string]$policy.AssignmentId)
+Set-ItemProperty -Path $registry -Name TargetStation -Value $target
 foreach ($name in ($files | Where-Object { $_ -like '*.ps1' -or $_ -like '*.psm1' }) + 'station-policy.json') {
     $fingerprint = (Get-FileHash (Join-Path $app $name) -Algorithm SHA256).Hash.ToLowerInvariant()
     Set-ItemProperty -Path $registry -Name "SHA256-$name" -Value $fingerprint
