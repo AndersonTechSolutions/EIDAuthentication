@@ -8,6 +8,8 @@ notes are in [LSA-PROTECTION-PLAN.md](LSA-PROTECTION-PLAN.md) and the [project R
 
 ## The idea in one picture
 
+![Animated summary of smart-card sign-in: insert, trust check, PIN, card unlocks, signed in](img/windows-signin.gif)
+
 The card holds a secret key that never leaves the chip. Windows keeps the user's password **encrypted so that
 only that card can unlock it**. Inserting the card and entering the PIN lets the card decrypt the password,
 and the credential provider hands it to Windows as an ordinary logon.
