@@ -16,6 +16,8 @@ If you would like to track how I am doing with working on this fork, check out t
 
 https://github.com/uberlinuxguy/EIDAuthentication/discussions/2
 
+> **Plain-language overview:** [Documentation/HOW-IT-WORKS.md](Documentation/HOW-IT-WORKS.md)
+
 ## AndersonTech changes (v0.3.0): card sign-in with LSA protection on
 
 Kiosk mode: inserting an enrolled badge signs in to, or unlocks, a local Windows account without typing.
