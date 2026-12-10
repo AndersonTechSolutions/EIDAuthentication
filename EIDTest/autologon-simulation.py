@@ -46,7 +46,8 @@ void ObserveReader(SCARD_READERSTATE& sample, BOOL fInitialScan) {
 def pin_and_container_code():
     stored = (tests.parent / "EIDCardLibrary/StoredCredentialManagement.cpp").read_text()
     pin = "\n".join(function_definition(stored, name) for name in (
-        "CertificateKeyMatches", "VerifyCardLocation", "CStoredCredentialManager::GetResponseFromCryptedChallenge",
+        "CertificateKeyMatches", "VerifyCardLocation", "RecoverReaderKey", "AcquireCertificatePinKey",
+        "CStoredCredentialManager::GetResponseFromCryptedChallenge",
     ))
     start = factory.index("std::basic_string<TCHAR> containerName(szWideContainerName);")
     end = factory.index("\n\t\t\t{\n\t\t\t\tfor (DWORD", start)
@@ -89,12 +90,13 @@ void PublishDefaultForTest() {
     HCRYPTKEY hKey = 0;
     constexpr DWORD dwFlags = CRYPT_FIRST, dwKeyNumMax = 1;
     constexpr DWORD pKeySpecs[] = {AT_KEYEXCHANGE};
+    CHAR szContainerName[1024] = {};
+    DWORD dwContainerNameLen = 0;
     constexpr USHORT ActivityCount = 9;
     constexpr BOOL fTrackInsertion = TRUE;
     LPCTSTR szReaderName = L"ICC";
     LPCTSTR szCardName = L"card";
     LPCTSTR szProviderName = L"provider";
-    LPCTSTR szMainContainerName = L"reader-only";
 """ + factory[start:end] + "\n}\n"
 
 
@@ -102,13 +104,15 @@ def pin_selection_code():
     credential = (tests.parent / "EIDCredentialProvider/CEIDCredential.cpp").read_text()
     start = credential.index("        // auto logon : the PIN field")
     end = credential.index("        // the fields to type", start)
-    return """
+    authorization = re.search(r"^    const BOOL fAutoLogonAuthorized = .*;$", credential, re.M)[0]
+    authorization = authorization.replace("&_lAutoLogonAuthorized", "&tile._lAutoLogonAuthorized")
+    return function_definition(credential, "CEIDCredential::AuthorizeAutoLogon") + """
 bool UseStoredPinForTest(CEIDCredential& tile, PWSTR pwzPin) {
     const DWORD _dwRid = 1;
     const int _eMode = EidTileLogon;
     PWSTR pwzAutoLogonPin = nullptr;
     bool _fAutoLogonPinUsed = false;
-""" + credential[start:end] + "    return _fAutoLogonPinUsed;\n}\n"
+""" + authorization + "\n" + credential[start:end] + "    return _fAutoLogonPinUsed;\n}\n"
 
 
 def simulate(source, include, code):

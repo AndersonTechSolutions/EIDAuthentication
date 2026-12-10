@@ -709,6 +709,11 @@ BOOL CEIDCredential::HasAutoLogonPin()
 	return _eMode == EidTileLogon && EIDHasAutoLogonPin(_dwRid);
 }
 
+void CEIDCredential::AuthorizeAutoLogon()
+{
+	InterlockedExchange(&_lAutoLogonAuthorized, 1);
+}
+
 static VOID AuditLogonResult(__in CContainer* pContainer, __in CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus, __in BOOL fTap, __in NTSTATUS ntsStatus);
 
 HRESULT CEIDCredential::GetSerialization(
@@ -727,6 +732,7 @@ HRESULT CEIDCredential::GetSerialization(
     PWSTR pwzPassword = NULL;
     PWSTR pwzProtectedPassword = NULL;
     PCWSTR szMissing = NULL;
+    const BOOL fAutoLogonAuthorized = InterlockedExchange(&_lAutoLogonAuthorized, 0) != 0;
     const EIDCardLocation card = _pContainer->GetCardLocation();
 
     *pcpgsr = CPGSR_NO_CREDENTIAL_NOT_FINISHED;
@@ -742,7 +748,7 @@ HRESULT CEIDCredential::GetSerialization(
             __leave;
         }
         // auto logon : the PIN field is empty, use the PIN stored for this user (or this computer)
-        if ((pwzPin == NULL || pwzPin[0] == L'\0') && _eMode != EidTileEnroll && GetPolicyValue(AutoLogonOnCardInsert)
+        if (fAutoLogonAuthorized && (!pwzPin || !pwzPin[0]) && _eMode == EidTileLogon && GetPolicyValue(AutoLogonOnCardInsert)
             && EIDGetAutoLogonPin(_dwRid, &pwzAutoLogonPin))
         {
             EIDCardLibraryTrace(WINEVENT_LEVEL_INFO,L"Using the auto logon PIN");

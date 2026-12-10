@@ -257,7 +257,19 @@ BOOL CContainerHolderFactory<T>::ConnectNotificationGeneric(__in LPCTSTR szReade
 	if (dwFlags == CRYPT_FIRST && (!fTrackInsertion || SchContextMatchesReader(HCryptProv, szReaderName)))
 	{
 		EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"CryptGetProvParam 0x%08x - creating containers manually",GetLastError());
-		// the default container can be enumerated but PP_ENUMCONTAINERS doesn't work
+		// Keep the actual container name when the CSP provides it.
+		TCHAR szDefaultName[1024] = {};
+		dwContainerNameLen = ARRAYSIZE(szContainerName);
+		if (CryptGetProvParam(HCryptProv, PP_CONTAINER, (PBYTE)szContainerName, &dwContainerNameLen, 0)
+			&& dwContainerNameLen > 0 && dwContainerNameLen <= ARRAYSIZE(szContainerName)
+			&& szContainerName[dwContainerNameLen - 1] == '\0')
+		{
+#ifdef UNICODE
+			MultiByteToWideChar(CP_ACP, 0, szContainerName, -1, szDefaultName, ARRAYSIZE(szDefaultName));
+#else
+			_tcscpy_s(szDefaultName, ARRAYSIZE(szDefaultName), szContainerName);
+#endif
+		}
 		for (DWORD i = 0; i < dwKeyNumMax; i++)
 		{
 			if (CryptGetUserKey(HCryptProv,
@@ -272,11 +284,11 @@ BOOL CContainerHolderFactory<T>::ConnectNotificationGeneric(__in LPCTSTR szReade
 						&DataSize,
 						0))
 				{
-					CreateItemFromCertificateBlob(hProv, szReaderName,szCardName,szProviderName,
-						szMainContainerName, pKeySpecs[i],ActivityCount, Data, DataSize, fTrackInsertion);
+					CreateItemFromCertificateBlob(HCryptProv, szReaderName,szCardName,szProviderName,
+						szDefaultName, pKeySpecs[i],ActivityCount, Data, DataSize, fTrackInsertion);
 				}
 				CryptDestroyKey(hKey);
-				hKey = NULL;
+				hKey = 0;
 			}
 		}
 	}
