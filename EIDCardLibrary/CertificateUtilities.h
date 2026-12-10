@@ -23,6 +23,8 @@ PCCERT_CONTEXT SelectCertificateWithPrivateKey(HWND hWnd = NULL);
 BOOL AskForCard(LPWSTR szReader, DWORD ReaderLength,LPWSTR szCard,DWORD CardLength);
 
 BOOL SchGetProviderNameFromCardName(__in LPCTSTR szCardName, __out LPTSTR szProviderName, __out PDWORD pdwProviderNameLen);
+// ActivityCount is zero for callers without a reader notification.
+BOOL SchIsCardInReader(__in LPCTSTR szReaderName, __in USHORT ActivityCount);
 
 #define UI_CERTIFICATE_INFO_SAVEON_USERSTORE 0
 #define UI_CERTIFICATE_INFO_SAVEON_SYSTEMSTORE 1
