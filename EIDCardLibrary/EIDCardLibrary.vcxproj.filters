@@ -35,6 +35,12 @@
     <ClCompile Include="AutoLogon.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="EnrollmentLock.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="ProtectedEnrollment.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="GPO.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -94,6 +100,15 @@
     <ClInclude Include="AutoLogon.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="EnrollmentRecord.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="EnrollmentStorage.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="ProtectedEnrollment.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="GPO.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -125,4 +140,4 @@
   <ItemGroup>
     <None Include="ReadMe.txt" />
   </ItemGroup>
-</Project>
+</Project>

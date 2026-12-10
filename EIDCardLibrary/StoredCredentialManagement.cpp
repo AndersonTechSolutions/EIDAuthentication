@@ -37,7 +37,6 @@
 #define CREDENTIALPROVIDER MS_ENH_RSA_AES_PROV
 #define CREDENTIALKEYLENGTH 256
 #define CREDENTIALCRYPTALG CALG_AES_256
-#define CREDENTIAL_LSAPREFIX L"L$_EID_"
 #define CREDENTIAL_CONTAINER TEXT("EIDCredential")
 
 #pragma comment(lib,"Crypt32")
@@ -52,6 +51,7 @@ extern "C"
 }
 
 // level 1
+#include "EnrollmentStorage.h"
 #include "StoredCredentialManagement.h"
 #include "CertificateValidation.h"
 CStoredCredentialManager *CStoredCredentialManager::theSingleInstance = NULL;
@@ -405,7 +405,13 @@ BOOL CStoredCredentialManager::CreateCredential(__in DWORD dwRid, __in PCCERT_CO
 				EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"EncryptPasswordAndSaveIt");
 				__leave;
 			}
-			usSecretSize = (USHORT) sizeof(EID_PRIVATE_DATA) + usEncryptedPasswordSize + usSymetricKeySize + (USHORT) pCertContext->cbCertEncoded;
+			const ULONGLONG size = static_cast<ULONGLONG>(pCertContext->cbCertEncoded) + sizeof(EID_PRIVATE_DATA) + usEncryptedPasswordSize + usSymetricKeySize;
+			if (size > 0xFFFF)
+			{
+				dwError = ERROR_INVALID_DATA;
+				__leave;
+			}
+			usSecretSize = (USHORT) size;
 			pbSecret = (PEID_PRIVATE_DATA) EIDAlloc(usSecretSize);
 			if (!pbSecret)
 			{
@@ -413,6 +419,7 @@ BOOL CStoredCredentialManager::CreateCredential(__in DWORD dwRid, __in PCCERT_CO
 				EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by EIDAlloc", GetLastError());
 				__leave;
 			}
+			ZeroMemory(pbSecret, usSecretSize);
 			DWORD dwHashSize = 20;
 			fStatus = CryptHashCertificate(NULL, CALG_SHA1, 0, pCertContext->pbCertEncoded, pCertContext->cbCertEncoded, pbSecret->Hash, &dwHashSize);
 			if (!fStatus)
@@ -437,7 +444,13 @@ BOOL CStoredCredentialManager::CreateCredential(__in DWORD dwRid, __in PCCERT_CO
 		else
 		{
 		// uncrypted
-			usSecretSize = (USHORT) sizeof(EID_PRIVATE_DATA) + usPasswordSize + (USHORT) pCertContext->cbCertEncoded;
+			const ULONGLONG size = static_cast<ULONGLONG>(pCertContext->cbCertEncoded) + sizeof(EID_PRIVATE_DATA) + usPasswordSize;
+			if (size > 0xFFFF)
+			{
+				dwError = ERROR_INVALID_DATA;
+				__leave;
+			}
+			usSecretSize = (USHORT) size;
 			pbSecret = (PEID_PRIVATE_DATA) EIDAlloc(usSecretSize);
 			if (!pbSecret)
 			{
@@ -445,6 +458,7 @@ BOOL CStoredCredentialManager::CreateCredential(__in DWORD dwRid, __in PCCERT_CO
 				EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by EIDAlloc", GetLastError());
 				__leave;
 			}
+			ZeroMemory(pbSecret, usSecretSize);
 			pbSecret->dwType = eidpdtClearText;
 			pbSecret->dwCertificatSize = (USHORT) pCertContext->cbCertEncoded;
 			pbSecret->dwSymetricKeySize = 0;
@@ -475,7 +489,10 @@ BOOL CStoredCredentialManager::CreateCredential(__in DWORD dwRid, __in PCCERT_CO
 		if (pEncryptedPassword)
 			EIDFree(pEncryptedPassword);
 		if (pbSecret)
+		{
+			SecureZeroMemory(pbSecret, usSecretSize);
 			EIDFree(pbSecret);
+		}
 		if (hSymetricKey)
 			CryptDestroyKey(hSymetricKey);
 		if (hKey)
@@ -562,6 +579,13 @@ BOOL CStoredCredentialManager::UpdateCredential(__in DWORD dwRid, __in PWSTR szP
 	DWORD dwError = 0;
 	PCCERT_CONTEXT pCertContext = NULL;
 	BOOL fEncrypt;
+	HANDLE enrollmentLock = NULL;
+	const DWORD lockError = EIDLockEnrollment(&enrollmentLock);
+	if (lockError != ERROR_SUCCESS)
+	{
+		SetLastError(lockError);
+		return FALSE;
+	}
 	__try
 	{
 		if (!dwRid)
@@ -588,7 +612,8 @@ BOOL CStoredCredentialManager::UpdateCredential(__in DWORD dwRid, __in PWSTR szP
 	}
 	__finally
 	{
-
+		EIDUnlockEnrollment(enrollmentLock);
+		if (pCertContext) CertFreeCertificateContext(pCertContext);
 	}
 	SetLastError(dwError);
 	return fReturn;
@@ -746,76 +771,11 @@ BOOL CStoredCredentialManager::ExportCredential(__in DWORD dwRid, __out PBYTE* p
 	return TRUE;
 }
 
-// stores an exported credential for dwRid after checking it : well formed, encrypted, a certificate
-// trusted here (chain, EKU, Disallowed) and not enrolled for another account of this computer
 BOOL CStoredCredentialManager::ImportCredential(__in DWORD dwRid, __in_bcount(cbData) PBYTE pbData, __in DWORD cbData)
 {
-	PEID_PRIVATE_DATA pPrivateData = (PEID_PRIVATE_DATA) pbData;
-	PCCERT_CONTEXT pCertContext = NULL;
-	PWSTR szOtherUser = NULL;
-	DWORD dwOtherRid = 0;
-	DWORD dwError = 0;
-	BOOL fReturn = FALSE;
-	__try
-	{
-		DWORD dwHeader = FIELD_OFFSET(EID_PRIVATE_DATA, Data);
-		if (!dwRid || !pbData || cbData < dwHeader || cbData > 0xFFFF || pPrivateData->dwType != eidpdtCrypted)
-		{
-			dwError = ERROR_INVALID_DATA;
-			__leave;
-		}
-		DWORD dwData = cbData - dwHeader;
-		if (pPrivateData->dwCertificatSize == 0 || pPrivateData->dwSymetricKeySize == 0 || pPrivateData->dwPasswordSize == 0
-			|| (DWORD) pPrivateData->dwCertificatOffset + pPrivateData->dwCertificatSize > dwData
-			|| (DWORD) pPrivateData->dwSymetricKeyOffset + pPrivateData->dwSymetricKeySize > dwData
-			|| (DWORD) pPrivateData->dwPasswordOffset + pPrivateData->dwPasswordSize > dwData)
-		{
-			dwError = ERROR_INVALID_DATA;
-			__leave;
-		}
-		pCertContext = CertCreateCertificateContext(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
-			pPrivateData->Data + pPrivateData->dwCertificatOffset, pPrivateData->dwCertificatSize);
-		if (!pCertContext)
-		{
-			dwError = GetLastError();
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"CertCreateCertificateContext 0x%08x", dwError);
-			__leave;
-		}
-		BYTE Hash[CERT_HASH_LENGTH];
-		DWORD dwHashSize = CERT_HASH_LENGTH;
-		if (!CryptHashCertificate(NULL, CALG_SHA1, 0, pCertContext->pbCertEncoded, pCertContext->cbCertEncoded, Hash, &dwHashSize)
-			|| memcmp(Hash, pPrivateData->Hash, CERT_HASH_LENGTH) != 0)
-		{
-			dwError = ERROR_INVALID_DATA;
-			__leave;
-		}
-		if (!IsTrustedCertificate(pCertContext))
-		{
-			dwError = GetLastError();
-			if (!dwError) dwError = (DWORD) CERT_E_UNTRUSTEDROOT;
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Untrusted certificate 0x%08x", dwError);
-			__leave;
-		}
-		if (GetUsernameFromCertContext(pCertContext, &szOtherUser, &dwOtherRid) && dwOtherRid != dwRid)
-		{
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"The card is enrolled for %s here", szOtherUser);
-			dwError = ERROR_ALREADY_ASSIGNED;
-			__leave;
-		}
-		if (!StorePrivateData(dwRid, pbData, (USHORT) cbData))
-		{
-			dwError = GetLastError();
-			__leave;
-		}
-		fReturn = TRUE;
-	}
-	__finally
-	{
-		if (pCertContext) CertFreeCertificateContext(pCertContext);
-		if (szOtherUser) EIDFree(szOtherUser);
-	}
-	SetLastError(dwError);
-	return fReturn;
+	const DWORD error = EIDStoreEnrollmentCredential(dwRid, pbData, cbData, TRUE);
+	SetLastError(error);
+	return error == ERROR_SUCCESS;
 }
 
 BOOL CStoredCredentialManager::RemoveStoredCredential(__in DWORD dwRid)
@@ -859,12 +819,24 @@ BOOL CStoredCredentialManager::GetPassword(__in DWORD dwRid, __in PCCERT_CONTEXT
 	DWORD dwResponseSize = 0, dwChallengeSize = 0;
 	DWORD dwError = 0;
 	DWORD type;
+	HANDLE enrollmentLock = NULL;
+	const DWORD lockError = EIDLockEnrollment(&enrollmentLock);
+	if (lockError != ERROR_SUCCESS)
+	{
+		SetLastError(lockError);
+		return FALSE;
+	}
 	__try
 	{
 		if (!dwRid)
 		{
 			dwError = ERROR_NONE_MAPPED;
 			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"dwRid 0x%08x",dwError);
+			__leave;
+		}
+		if (!EIDEnrollmentCertificateMatches(dwRid, pContext))
+		{
+			dwError = GetLastError();
 			__leave;
 		}
 		EIDCardLibraryTrace(WINEVENT_LEVEL_VERBOSE,L"GetChallenge");
@@ -897,6 +869,7 @@ BOOL CStoredCredentialManager::GetPassword(__in DWORD dwRid, __in PCCERT_CONTEXT
 	}
 	__finally
 	{
+		EIDUnlockEnrollment(enrollmentLock);
 		if (pChallenge)
 		{
 			SecureZeroMemory(pChallenge, dwChallengeSize);
@@ -2072,262 +2045,18 @@ BOOL CStoredCredentialManager::VerifySignatureChallengeResponse(__in DWORD dwRid
 
 BOOL CStoredCredentialManager::StorePrivateData(__in DWORD dwRid, __in_opt PBYTE pbSecret, __in_opt USHORT usSecretSize)
 {
-	// v0.3.0 : always the LSA secret, also outside lsass (LogonUI and the admin commands run as SYSTEM).
-	// The former fallback outside lsass wrote the credential to a file in %TEMP%.
-
-	LSA_OBJECT_ATTRIBUTES ObjectAttributes;
-    LSA_HANDLE LsaPolicyHandle = NULL;
-
-    LSA_UNICODE_STRING lusSecretName;
-    LSA_UNICODE_STRING lusSecretData;
-	WCHAR szLsaKeyName[256];
-    NTSTATUS ntsResult = STATUS_SUCCESS;
-    //  Object attributes are reserved, so initialize to zeros.
-    ZeroMemory(&ObjectAttributes, sizeof(ObjectAttributes));
-	DWORD dwError = 0;
-	BOOL fReturn = FALSE;
-	__try
-	{
-		//  Get a handle to the Policy object.
-		ntsResult = LsaOpenPolicy(
-			NULL,    // local machine
-			&ObjectAttributes, 
-			POLICY_CREATE_SECRET | READ_CONTROL | WRITE_OWNER | WRITE_DAC,
-			&LsaPolicyHandle);
-
-		if( STATUS_SUCCESS != ntsResult )
-		{
-			//  An error occurred. Display it as a win32 error code.
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by LsaOpenPolicy", ntsResult);
-			dwError = LsaNtStatusToWinError(ntsResult);
-			__leave;
-		} 
-
-		//  Initialize an LSA_UNICODE_STRING for the name of the
-		wsprintf(szLsaKeyName, L"%s_%08X", CREDENTIAL_LSAPREFIX, dwRid);
-	
-		lusSecretName.Buffer = szLsaKeyName;
-		lusSecretName.Length = (USHORT) wcslen(szLsaKeyName)* sizeof(WCHAR);
-		lusSecretName.MaximumLength = lusSecretName.Length;
-		//  If the pwszSecret parameter is NULL, then clear the secret.
-		if( NULL == pbSecret )
-		{
-			EIDCardLibraryTrace(WINEVENT_LEVEL_INFO,L"Clearing %x",dwRid);
-			ntsResult = LsaStorePrivateData(
-				LsaPolicyHandle,
-				&lusSecretName,
-				NULL);
-		}
-		else
-		{
-			EIDCardLibraryTrace(WINEVENT_LEVEL_INFO,L"Setting %x",dwRid);
-			//  Initialize an LSA_UNICODE_STRING for the value
-			//  of the private data. 
-			lusSecretData.Buffer = (PWSTR) pbSecret;
-			lusSecretData.Length = usSecretSize;
-			lusSecretData.MaximumLength = usSecretSize;
-			ntsResult = LsaStorePrivateData(
-				LsaPolicyHandle,
-				&lusSecretName,
-				&lusSecretData);
-		}
-		if( STATUS_SUCCESS != ntsResult )
-		{
-			//  An error occurred. Display it as a win32 error code.
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by LsaStorePrivateData", ntsResult);
-			dwError = LsaNtStatusToWinError(ntsResult);
-			__leave;
-		}
-		fReturn = TRUE;
-	}
-	__finally
-	{
-		if (LsaPolicyHandle) LsaClose(LsaPolicyHandle);
-	} 
-	SetLastError(dwError);
-    return fReturn;
-
-}
-
-BOOL CStoredCredentialManager::StorePrivateDataDebug(__in DWORD dwRid, __in_opt PBYTE pbSecret, __in_opt USHORT usSecretSize)
-{
-	HANDLE hFile = INVALID_HANDLE_VALUE;
-	TCHAR szFileName[MAX_PATH];
-	TCHAR szTempPath[MAX_PATH];
-	BOOL fReturn = FALSE;
-	DWORD dwError = 0, dwWritten;
-	__try
-	{
-		if (!GetTempPath(ARRAYSIZE(szTempPath), szTempPath))
-		{
-			dwError = GetLastError();
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"GetTempPath 0x%08x", dwError);
-			__leave;
-		}
-		_stprintf_s(szFileName, ARRAYSIZE(szFileName),TEXT("%sEIDCredential%4x.txt"),szTempPath,dwRid);
-		if (!pbSecret)
-		{
-			DeleteFile(szFileName);
-		}
-		else
-		{
-			hFile = CreateFile(szFileName, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0,NULL);
-			if (hFile == INVALID_HANDLE_VALUE)
-			{
-				dwError = GetLastError();
-				EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"CreateFile 0x%08x", dwError);
-				__leave;
-			}
-			if (!WriteFile(hFile, pbSecret, usSecretSize,&dwWritten, NULL))
-			{
-				dwError = GetLastError();
-				EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"WriteFile 0x%08x", dwError);
-				__leave;
-			}
-		}
-		fReturn = TRUE;
-	}
-	__finally
-	{
-		if (hFile != INVALID_HANDLE_VALUE)
-		{
-			CloseHandle(hFile);
-		}
-	}
-	SetLastError(dwError);
-	return fReturn;
+	const DWORD error = EIDStoreEnrollmentCredential(dwRid, pbSecret, usSecretSize);
+	SetLastError(error);
+	return error == ERROR_SUCCESS;
 }
 
 BOOL CStoredCredentialManager::RetrievePrivateData(__in DWORD dwRid, __out PEID_PRIVATE_DATA *ppPrivateData, __out_opt PDWORD pdwSize)
 {
-	// v0.3.0 : always the LSA secret (see StorePrivateData)
-
-	LSA_OBJECT_ATTRIBUTES ObjectAttributes;
-    LSA_HANDLE LsaPolicyHandle = NULL;
-	PLSA_UNICODE_STRING pData = NULL;
-    LSA_UNICODE_STRING lusSecretName;
-	WCHAR szLsaKeyName[256];
-	NTSTATUS ntsResult = STATUS_SUCCESS;
-    //  Object attributes are reserved, so initialize to zeros.
-    ZeroMemory(&ObjectAttributes, sizeof(ObjectAttributes));
-	DWORD dwError = 0;
-	BOOL fReturn = FALSE;
-	__try
-	{
-		//  Get a handle to the Policy object.
-		ntsResult = LsaOpenPolicy(
-			NULL,    // local machine
-			&ObjectAttributes, 
-			POLICY_GET_PRIVATE_INFORMATION,
-			&LsaPolicyHandle);
-
-		if( STATUS_SUCCESS != ntsResult )
-		{
-			//  An error occurred. Display it as a win32 error code.
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by LsaOpenPolicy", ntsResult);
-			dwError = LsaNtStatusToWinError(ntsResult);
-			__leave;
-		} 
-
-		//  Initialize an LSA_UNICODE_STRING for the name of the
-		//  private data ("DefaultPassword").
-		wsprintf(szLsaKeyName, L"%s_%08X", CREDENTIAL_LSAPREFIX, dwRid);
-	
-		lusSecretName.Buffer = szLsaKeyName;
-		lusSecretName.Length = (USHORT) wcslen(szLsaKeyName)* sizeof(WCHAR);
-		lusSecretName.MaximumLength = lusSecretName.Length;
-    
-		EIDCardLibraryTrace(WINEVENT_LEVEL_VERBOSE,L"Reading dwRid = 0x%x", dwRid);
-		ntsResult = LsaRetrievePrivateData(LsaPolicyHandle,&lusSecretName,&pData);
-		if( STATUS_SUCCESS != ntsResult )
-		{
-			if (0xc0000034 == ntsResult)
-			{
-				EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Private info not found for dwRid = 0x%x", dwRid);
-			}
-			else
-			{
-				EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by LsaRetrievePrivateData", ntsResult);
-			}
-			dwError = LsaNtStatusToWinError(ntsResult);
-			__leave;
-		} 
-		*ppPrivateData = (PEID_PRIVATE_DATA) EIDAlloc(pData->Length);
-		if (!*ppPrivateData)
-		{
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by EIDAlloc", GetLastError());
-			__leave;
-		}
-		memcpy(*ppPrivateData, pData->Buffer, pData->Length);
-		if (pdwSize)
-		{
-			*pdwSize = pData->Length;
-		}
-		fReturn = TRUE;
-	}
-	__finally
-	{
-		if (LsaPolicyHandle) LsaClose(LsaPolicyHandle);
-		if (pData) LsaFreeMemory(pData);
-	}
-	SetLastError(dwError);
-	return fReturn;
-}
-
-BOOL CStoredCredentialManager::RetrievePrivateDataDebug(__in DWORD dwRid, __out PEID_PRIVATE_DATA *ppPrivateData)
-{
-	TCHAR szFileName[MAX_PATH];
-	TCHAR szTempPath[MAX_PATH];
-	HANDLE hFile = INVALID_HANDLE_VALUE;
-	BOOL fReturn = FALSE;
-	DWORD dwError = 0, dwRead, dwSize;
-	__try
-	{
-		if (!GetTempPath(ARRAYSIZE(szTempPath), szTempPath))
-		{
-			dwError = GetLastError();
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"GetTempPath 0x%08x", dwError);
-			__leave;
-		}
-		_stprintf_s(szFileName, ARRAYSIZE(szFileName),TEXT("%sEIDCredential%4x.txt"),szTempPath,dwRid);
-		hFile = CreateFile(szFileName, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0,NULL);
-		if (hFile == INVALID_HANDLE_VALUE)
-		{
-			dwError = GetLastError();
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"CreateFile 0x%08x", dwError);
-			__leave;
-		}
-		dwSize = GetFileSize(hFile, NULL);
-		if (INVALID_FILE_SIZE == dwSize)
-		{
-			dwError = GetLastError();
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"GetFileSize 0x%08x", dwError);
-			__leave;
-		}
-		*ppPrivateData = (PEID_PRIVATE_DATA) EIDAlloc(dwSize);
-		if (!*ppPrivateData)
-		{
-			dwError = GetLastError();
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"EIDAlloc 0x%08x", dwError);
-			__leave;
-		}
-		if (!ReadFile(hFile, *ppPrivateData, dwSize,&dwRead, NULL))
-		{
-			dwError = GetLastError();
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"WriteFile 0x%08x", dwError);
-			__leave;
-		}
-		fReturn = TRUE;
-	}
-	__finally
-	{
-		if (hFile != INVALID_HANDLE_VALUE)
-		{
-			CloseHandle(hFile);
-		}
-	}
-	SetLastError(dwError);
-	return fReturn;
+	PBYTE bytes = NULL;
+	const DWORD error = EIDLoadEnrollmentCredential(dwRid, &bytes, pdwSize);
+	*ppPrivateData = reinterpret_cast<PEID_PRIVATE_DATA>(bytes);
+	SetLastError(error);
+	return error == ERROR_SUCCESS;
 }
 
 BOOL CStoredCredentialManager::HasStoredCredential(__in DWORD dwRid)

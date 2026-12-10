@@ -35,6 +35,7 @@
 #include "../EIDCardLibrary/Package.h"
 #include "../EIDCardLibrary/GPO.h"
 #include "../EIDCardLibrary/AutoLogon.h"
+#include "../EIDCardLibrary/EnrollmentStorage.h"
 #include "../EIDCardLibrary/StoredCredentialManagement.h"
 
 #include <CodeAnalysis/warnings.h>
@@ -63,6 +64,9 @@ CEIDCredential::CEIDCredential(CContainer* container):
 	_szPendingAccount = NULL;
 	_szPendingPassword = NULL;
 	_szPendingPin = NULL;
+	_dwAttemptRid = 0;
+	_fAttemptVersioned = FALSE;
+	ZeroMemory(_rgbAttemptRevision, sizeof(_rgbAttemptRevision));
 	_dwRid = 0;
 	_eMode = EidTileLogon;
 	Initialize();
@@ -171,8 +175,19 @@ HRESULT CEIDCredential::Initialize()
 		EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"not SUCCEEDED");
 	}
 	// card not enrolled on this computer, or stored password refused by Windows last time
-	_dwRid = _pContainer->GetRid();
-	SetMode(!_dwRid ? EidTileEnroll : (EIDIsPasswordStale(_dwRid) ? EidTileStalePassword : EidTileLogon));
+	EID_TILE_MODE eMode = EidTileEnroll;
+	{
+		EnrollmentLock enrollment;
+		if (enrollment.Status() == ERROR_SUCCESS)
+		{
+			_dwRid = _pContainer->GetRid();
+			if (_dwRid)
+			{
+				eMode = EIDIsPasswordStale(_dwRid) ? EidTileStalePassword : EidTileLogon;
+			}
+		}
+	}
+	SetMode(eMode);
     return S_OK;
 }
 
@@ -217,61 +232,107 @@ VOID CEIDCredential::ClearPending()
 	SecureFreeString(&_szPendingPin);
 	CoTaskMemFree(_szPendingAccount);
 	_szPendingAccount = NULL;
+	_dwAttemptRid = 0;
 }
 
-// the logon with the typed password succeeded : store it, wrapped with the public key of the card
-VOID CEIDCredential::CompletePending()
+BOOL CEIDCredential::CaptureEnrollmentAttempt(DWORD dwRid)
 {
+	_dwAttemptRid = 0;
+	if (!EIDReadEnrollmentMarker(dwRid, _rgbAttemptRevision, &_fAttemptVersioned))
+	{
+		return FALSE;
+	}
+	_dwAttemptRid = dwRid;
+	return TRUE;
+}
+
+// Call with the enrollment lock held. An unversioned attempt may only act on
+// unversioned state, and a protected attempt may only act on the revision it used.
+BOOL CEIDCredential::MatchesEnrollmentAttempt()
+{
+	BYTE rgbRevision[16] = {};
+	BOOL fVersioned = FALSE;
+	return _dwAttemptRid
+		&& EIDReadEnrollmentMarker(_dwAttemptRid, rgbRevision, &fVersioned)
+		&& fVersioned == _fAttemptVersioned
+		&& (!fVersioned || memcmp(rgbRevision, _rgbAttemptRevision, sizeof(rgbRevision)) == 0);
+}
+
+// The logon with the typed password succeeded. Wrap it with the card public key.
+BOOL CEIDCredential::CompletePending()
+{
+	EnrollmentLock enrollment;
+	if (enrollment.Status() != ERROR_SUCCESS || !MatchesEnrollmentAttempt())
+	{
+		return FALSE;
+	}
+
 	CStoredCredentialManager* manager = CStoredCredentialManager::Instance();
-	PCCERT_CONTEXT pCertContext = _pContainer->GetCertificate();
-	const EIDCardLocation card = _pContainer->GetCardLocation();
+	const DWORD dwRid = _dwAttemptRid;
 	if (_eMode == EidTileEnroll)
 	{
-		DWORD dwRid = GetRidFromUsername(_szPendingAccount);
-		PWSTR szCheck = NULL;
-		if (!dwRid)
+		// The provisional credential must have an empty slot. Card verification
+		// removes it on failure, so it must never replace a prior enrollment.
+		if (GetRidFromUsername(_szPendingAccount) != dwRid)
 		{
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"GetRidFromUsername %s 0x%08x", _szPendingAccount, GetLastError());
-			return;
+			return FALSE;
 		}
-		if (!manager->CreateCredential(dwRid, pCertContext, _szPendingPassword, 0, _pContainer->GetKeySpec() == AT_KEYEXCHANGE, FALSE))
+		PCCERT_CONTEXT pCertContext = _pContainer->GetCertificate();
+		if (!pCertContext)
 		{
+			return FALSE;
+		}
+		if (EIDEnrollmentCertificateMatches(dwRid, pCertContext) || GetLastError() != ERROR_FILE_NOT_FOUND)
+		{
+			CertFreeCertificateContext(pCertContext);
+			return FALSE;
+		}
+		BOOL fCreated = manager->CreateCredential(dwRid, pCertContext, _szPendingPassword, 0,
+			_pContainer->GetKeySpec() == AT_KEYEXCHANGE, FALSE);
+		DWORD dwError = fCreated ? ERROR_SUCCESS : GetLastError();
+		if (!fCreated)
+		{
+			CertFreeCertificateContext(pCertContext);
 			EIDAuditEvent(EVENTLOG_WARNING_TYPE, EID_EVENT_CARD_ENROLLED,
-				L"Unable to enroll the card %s for %s: error 0x%08X.", _pContainer->GetUserNameW(), _szPendingAccount, GetLastError());
-			return;
+				L"Unable to enroll the card %s for %s: error 0x%08X.", _pContainer->GetUserNameW(), _szPendingAccount, dwError);
+			return FALSE;
 		}
-		// GetSerialization stopped an explicitly refused PIN before the logon; decrypting the stored
-		// password here still proves that the stored credential works with this card and PIN
-		if (!manager->GetPassword(dwRid, pCertContext, _szPendingPin, &szCheck, &card))
+		// Prove that the newly wrapped credential works with this card and PIN.
+		const EIDCardLocation card = _pContainer->GetCardLocation();
+		PWSTR szCheck = NULL;
+		BOOL fVerified = manager->GetPassword(dwRid, pCertContext, _szPendingPin, &szCheck, &card);
+		dwError = fVerified ? ERROR_SUCCESS : GetLastError();
+		CertFreeCertificateContext(pCertContext);
+		if (!fVerified)
 		{
-			DWORD dwError = GetLastError();
 			manager->RemoveStoredCredential(dwRid);
 			EIDAuditEvent(EVENTLOG_WARNING_TYPE, EID_EVENT_CARD_ENROLLED,
 				L"Did not enroll the card %s for %s: the card refused the PIN or the key (error 0x%08X).", _pContainer->GetUserNameW(), _szPendingAccount, dwError);
-			return;
+			return FALSE;
 		}
 		SecureZeroMemory(szCheck, wcslen(szCheck) * sizeof(WCHAR));
 		EIDFree(szCheck);
 		EIDSetPasswordStale(dwRid, FALSE);
+		EIDLearnUserAutoLogonPin(dwRid, _szPendingPin);
 		EIDAuditEvent(EVENTLOG_INFORMATION_TYPE, EID_EVENT_CARD_ENROLLED,
 			L"Enrolled the card %s for %s (RID 0x%X) at the first sign-in with it.", _pContainer->GetUserNameW(), _szPendingAccount, dwRid);
-		EIDLearnUserAutoLogonPin(dwRid, _szPendingPin);
 		_dwRid = dwRid;
-		SetMode(EidTileLogon);
+		return TRUE;
 	}
-	else if (_eMode == EidTileStalePassword)
+	if (_eMode == EidTileStalePassword && _dwRid == dwRid)
 	{
-		if (!manager->UpdateCredential(_dwRid, _szPendingPassword, 0))
+		if (!manager->UpdateCredential(dwRid, _szPendingPassword, 0))
 		{
 			EIDAuditEvent(EVENTLOG_WARNING_TYPE, EID_EVENT_PASSWORD_UPDATED,
 				L"Unable to update the stored Windows password of %s: error 0x%08X.", _szPendingAccount, GetLastError());
-			return;
+			return FALSE;
 		}
-		EIDSetPasswordStale(_dwRid, FALSE);
+		EIDSetPasswordStale(dwRid, FALSE);
 		EIDAuditEvent(EVENTLOG_INFORMATION_TYPE, EID_EVENT_PASSWORD_UPDATED,
-			L"Updated the stored Windows password of %s (RID 0x%X) after a password change.", _szPendingAccount, _dwRid);
-		SetMode(EidTileLogon);
+			L"Updated the stored Windows password of %s (RID 0x%X) after a password change.", _szPendingAccount, dwRid);
+		return TRUE;
 	}
+	return FALSE;
 }
 
 CContainer* CEIDCredential::GetContainer()
@@ -716,6 +777,15 @@ void CEIDCredential::AuthorizeAutoLogon()
 
 static VOID AuditLogonResult(__in CContainer* pContainer, __in CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus, __in BOOL fTap, __in NTSTATUS ntsStatus);
 
+static VOID ReleaseEnrollmentLock(HANDLE& lock)
+{
+	if (lock)
+	{
+		EIDUnlockEnrollment(lock);
+		lock = NULL;
+	}
+}
+
 HRESULT CEIDCredential::GetSerialization(
     CREDENTIAL_PROVIDER_GET_SERIALIZATION_RESPONSE* pcpgsr,
     CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION* pcpcs, 
@@ -732,6 +802,7 @@ HRESULT CEIDCredential::GetSerialization(
     PWSTR pwzPassword = NULL;
     PWSTR pwzProtectedPassword = NULL;
     PCWSTR szMissing = NULL;
+    HANDLE enrollmentLock = NULL;
     const BOOL fAutoLogonAuthorized = InterlockedExchange(&_lAutoLogonAuthorized, 0) != 0;
     const EIDCardLocation card = _pContainer->GetCardLocation();
 
@@ -747,6 +818,43 @@ HRESULT CEIDCredential::GetSerialization(
             EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"GetComputerNameW failed 0x%08x",hr);
             __leave;
         }
+        if (_dwRid)
+        {
+            DWORD dwError = EIDLockEnrollment(&enrollmentLock);
+            if (dwError != ERROR_SUCCESS || !CaptureEnrollmentAttempt(_dwRid))
+            {
+                hr = HRESULT_FROM_WIN32(dwError != ERROR_SUCCESS ? dwError : ERROR_INVALID_DATA);
+                __leave;
+            }
+
+            // A tile can outlive a protected import for the same RID. Check the
+            // current card binding before reading or presenting any saved PIN.
+            PCCERT_CONTEXT certificate = _pContainer->GetCertificate();
+            BOOL fEnrollmentMatches = certificate && EIDEnrollmentCertificateMatches(_dwRid, certificate);
+            if (certificate)
+            {
+                CertFreeCertificateContext(certificate);
+            }
+            if (!fEnrollmentMatches)
+            {
+                ReleaseEnrollmentLock(enrollmentLock);
+                FormatStatus(STATUS_SMARTCARD_NO_KEYSET, (NTSTATUS) 0xFFFFFFFF,
+                    ppwszOptionalStatusText, pcpsiOptionalStatusIcon);
+                *pcpgsr = CPGSR_NO_CREDENTIAL_FINISHED;
+                hr = S_OK;
+                __leave;
+            }
+
+            EID_TILE_MODE eCurrentMode = EIDIsPasswordStale(_dwRid) ? EidTileStalePassword : EidTileLogon;
+            if (_eMode != eCurrentMode)
+            {
+                ReleaseEnrollmentLock(enrollmentLock);
+                SetMode(eCurrentMode);
+                hr = S_OK;
+                __leave;
+            }
+        }
+
         // auto logon : the PIN field is empty, use the PIN stored for this user (or this computer)
         if (fAutoLogonAuthorized && (!pwzPin || !pwzPin[0]) && _eMode == EidTileLogon && GetPolicyValue(AutoLogonOnCardInsert)
             && EIDGetAutoLogonPin(_dwRid, &pwzAutoLogonPin))
@@ -885,6 +993,7 @@ HRESULT CEIDCredential::GetSerialization(
                             ntsStatus = STATUS_SMARTCARD_IO_ERROR;
                             break;
                     }
+                    ReleaseEnrollmentLock(enrollmentLock);
                     AuditLogonResult(_pContainer, _cpus, _fAutoLogonPinUsed, ntsStatus);
                     FormatStatus(ntsStatus, (NTSTATUS) 0xFFFFFFFF, ppwszOptionalStatusText, pcpsiOptionalStatusIcon);
                     if (_pCredProvCredentialEvents)
@@ -903,9 +1012,11 @@ HRESULT CEIDCredential::GetSerialization(
                 if (!_fAutoLogonPinUsed)
                 {
                     EIDLearnUserAutoLogonPin(_dwRid, pwzPin);
+                    CaptureEnrollmentAttempt(_dwRid);
                 }
             }
         }
+        ReleaseEnrollmentLock(enrollmentLock);
         if (FAILED(hr))
         {
             __leave;
@@ -914,6 +1025,20 @@ HRESULT CEIDCredential::GetSerialization(
         // only if the logon proves it : see ReportResult
         if (_eMode != EidTileLogon)
         {
+            if (_eMode == EidTileEnroll)
+            {
+                DWORD dwRid = GetRidFromUsername(pwzAccount);
+                if (dwRid)
+                {
+                    DWORD dwError = EIDLockEnrollment(&enrollmentLock);
+                    if (dwError != ERROR_SUCCESS || !CaptureEnrollmentAttempt(dwRid))
+                    {
+                        hr = HRESULT_FROM_WIN32(dwError != ERROR_SUCCESS ? dwError : ERROR_INVALID_DATA);
+                        __leave;
+                    }
+                    ReleaseEnrollmentLock(enrollmentLock);
+                }
+            }
             hr = SHStrDupW(pwzPassword, &_szPendingPassword);
             if (SUCCEEDED(hr)) hr = SHStrDupW(pwzPin, &_szPendingPin);
             if (SUCCEEDED(hr)) hr = SHStrDupW(pwzAccount, &_szPendingAccount);
@@ -961,6 +1086,7 @@ HRESULT CEIDCredential::GetSerialization(
     }
     __finally
     {
+        ReleaseEnrollmentLock(enrollmentLock);
         if (pwzAutoLogonPin)
         {
             SecureZeroMemory(pwzAutoLogonPin, wcslen(pwzAutoLogonPin) * sizeof(WCHAR));
@@ -1031,21 +1157,32 @@ HRESULT CEIDCredential::ReportResult(
     )
 {
 	AuditLogonResult(_pContainer, _cpus, _fAutoLogonPinUsed, ntsStatus);
+	EID_TILE_MODE eNewMode = _eMode;
 	if (ntsStatus == STATUS_SUCCESS && _szPendingPassword)
 	{
-		CompletePending();
+		if (CompletePending())
+		{
+			eNewMode = EidTileLogon;
+		}
 	}
 	else if (ntsStatus != STATUS_SUCCESS && _fPasswordFromCard
 		&& (ntsStatus == STATUS_WRONG_PASSWORD || (ntsStatus == STATUS_LOGON_FAILURE && ntsSubstatus == STATUS_WRONG_PASSWORD)))
 	{
-		// the password was changed elsewhere (for example by JumpCloud) : ask for it once,
-		// and stop retrying the stored one, which would count towards the account lockout
-		EIDSetPasswordStale(_dwRid, TRUE);
-		SetMode(EidTileStalePassword);
+		EnrollmentLock enrollment;
+		if (enrollment.Status() == ERROR_SUCCESS && _dwAttemptRid == _dwRid && MatchesEnrollmentAttempt())
+		{
+			// Stop retrying a stored password Windows rejected for this enrollment.
+			EIDSetPasswordStale(_dwRid, TRUE);
+			eNewMode = EidTileStalePassword;
+		}
 	}
 	ClearPending();
 	_fAutoLogonPinUsed = FALSE;
 	_fPasswordFromCard = FALSE;
+	if (eNewMode != _eMode)
+	{
+		SetMode(eNewMode);
+	}
 	
 	if (ntsStatus == STATUS_SUCCESS)
 	{

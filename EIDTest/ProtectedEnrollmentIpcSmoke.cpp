@@ -1,0 +1,235 @@
+#include <windows.h>
+#include <lmerr.h>
+#include <sddl.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cwchar>
+#include <string>
+#include <vector>
+
+#include "../EIDCardLibrary/EnrollmentStorage.h"
+
+#pragma comment(lib, "Advapi32.lib")
+
+namespace
+{
+    constexpr DWORD TimeoutMs = 12000;
+    std::FILE* logFile = nullptr;
+
+    void Require(bool condition, const char* message)
+    {
+        if (condition)
+            return;
+        if (logFile)
+            std::fprintf(logFile, "%s (last error %lu)\n", message, GetLastError());
+        std::exit(1);
+    }
+
+    std::vector<BYTE> InspectFrame()
+    {
+        const char name[] = "EidIpcSmokeQ7Z9";
+        const BYTE units = sizeof(name) - 1;
+        const BYTE sid[] = {
+            1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0,
+            1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0xE9, 3, 0, 0
+        };
+        std::vector<BYTE> frame{
+            'E', 'I', 'D', 'P', 1, 0, 1, 0, static_cast<BYTE>(sizeof(sid) + 2 * units), 0, 0, 0,
+            units, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        };
+        for (size_t index = 0; index < units; ++index)
+        {
+            frame.push_back(static_cast<BYTE>(name[index]));
+            frame.push_back(0);
+        }
+        frame.insert(frame.end(), sid, sid + sizeof(sid));
+        return frame;
+    }
+
+    struct Pipe
+    {
+        HANDLE server;
+        HANDLE client;
+    };
+
+    Pipe CreatePipePair(const std::wstring& name, SECURITY_ATTRIBUTES& security, DWORD clientAccess)
+    {
+        const HANDLE server = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1, 4096, 4096, 0, &security);
+        Require(server != INVALID_HANDLE_VALUE, "CreateNamedPipe failed");
+        const HANDLE client = CreateFileW(name.c_str(), clientAccess, 0, nullptr, OPEN_EXISTING,
+            SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+        Require(client != INVALID_HANDLE_VALUE, "CreateFile on pipe failed");
+        Require(ConnectNamedPipe(server, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED,
+            "ConnectNamedPipe failed");
+        return {server, client};
+    }
+
+    HANDLE Launch(LPCWSTR dll, HANDLE request, HANDLE response)
+    {
+        SECURITY_ATTRIBUTES inheritable{sizeof(inheritable), nullptr, TRUE};
+        HANDLE error = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            &inheritable, OPEN_EXISTING, 0, nullptr);
+        Require(error != INVALID_HANDLE_VALUE, "CreateFile on NUL failed");
+        HANDLE handles[] = {request, response, error};
+
+        SIZE_T attributesSize = 0;
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &attributesSize);
+        auto* attributes = static_cast<PPROC_THREAD_ATTRIBUTE_LIST>(
+            HeapAlloc(GetProcessHeap(), 0, attributesSize));
+        Require(attributes && InitializeProcThreadAttributeList(attributes, 1, 0, &attributesSize),
+            "InitializeProcThreadAttributeList failed");
+        Require(UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            handles, sizeof(handles), nullptr, nullptr), "UpdateProcThreadAttribute failed");
+
+        STARTUPINFOEXW startup{};
+        startup.StartupInfo.cb = sizeof(startup);
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = request;
+        startup.StartupInfo.hStdOutput = response;
+        startup.StartupInfo.hStdError = error;
+        startup.lpAttributeList = attributes;
+
+        WCHAR systemDirectory[MAX_PATH];
+        const UINT count = GetSystemDirectoryW(systemDirectory, ARRAYSIZE(systemDirectory));
+        Require(count && count < ARRAYSIZE(systemDirectory), "GetSystemDirectory failed");
+        const std::wstring rundll32 = std::wstring(systemDirectory) + L"\\rundll32.exe";
+        std::wstring command = L"\"" + rundll32 + L"\" \"" + dll + L"\",ProtectedEnrollmentV1";
+        PROCESS_INFORMATION process{};
+        const BOOL created = CreateProcessW(rundll32.c_str(), &command[0], nullptr, nullptr, TRUE,
+            EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, &startup.StartupInfo, &process);
+        const DWORD createError = GetLastError();
+        DeleteProcThreadAttributeList(attributes);
+        HeapFree(GetProcessHeap(), 0, attributes);
+        CloseHandle(error);
+        SetLastError(createError);
+        Require(created, "CreateProcess for the protected export failed");
+        CloseHandle(process.hThread);
+        return process.hProcess;
+    }
+
+    void CheckReply(HANDLE pipe, BYTE kind, DWORD status)
+    {
+        BYTE reply[28]{};
+        DWORD pending = 0;
+        const ULONGLONG end = GetTickCount64() + TimeoutMs;
+        do
+        {
+            Require(PeekNamedPipe(pipe, nullptr, 0, nullptr, &pending, nullptr),
+                "pipe closed before the expected response");
+            if (pending >= sizeof(reply))
+                break;
+            Sleep(10);
+        } while (GetTickCount64() < end);
+        Require(pending >= sizeof(reply), "timed out waiting for the response");
+
+        DWORD length = 0;
+        Require(ReadFile(pipe, reply, sizeof(reply), &length, nullptr) && length == sizeof(reply),
+            "failed to read the response");
+        const BYTE expected[28] = {
+            'E', 'I', 'D', 'R', 1, 0, kind, 0, static_cast<BYTE>(status),
+            static_cast<BYTE>(status >> 8), static_cast<BYTE>(status >> 16), static_cast<BYTE>(status >> 24)
+        };
+        if (std::memcmp(reply, expected, sizeof(expected)) != 0)
+        {
+            std::fprintf(logFile, "Reply type %u status %02x%02x%02x%02x; expected type %u status %lu\n",
+                static_cast<unsigned>(reply[6]), static_cast<unsigned>(reply[11]),
+                static_cast<unsigned>(reply[10]), static_cast<unsigned>(reply[9]),
+                static_cast<unsigned>(reply[8]), static_cast<unsigned>(kind), status);
+            Require(false, "response bytes differed");
+        }
+    }
+
+    int CheckAdministratorLock()
+    {
+        if (EIDCheckLocalSystem() == ERROR_SUCCESS)
+        {
+            std::fprintf(stderr, "The administrator lock check must run outside SYSTEM.\n");
+            return 1;
+        }
+        HANDLE outer = nullptr, inner = nullptr;
+        const DWORD outerStatus = EIDLockEnrollment(&outer);
+        const DWORD innerStatus = outerStatus == ERROR_SUCCESS ? EIDLockEnrollment(&inner) : outerStatus;
+        const bool shared = outer && outer == inner;
+        EIDUnlockEnrollment(inner);
+        EIDUnlockEnrollment(outer);
+        if (!shared || outerStatus != ERROR_SUCCESS || innerStatus != ERROR_SUCCESS)
+        {
+            std::fprintf(stderr, "Administrator could not acquire the same recursive lock (%lu, %lu).\n",
+                outerStatus, innerStatus);
+            return 1;
+        }
+        std::puts("Elevated administrator opened the SYSTEM-created enrollment lock recursively");
+        return 0;
+    }
+
+    void RunExchange(LPCWSTR dll, const char* label, const std::vector<BYTE>& frame, DWORD expectedStatus,
+        bool protectedAcl)
+    {
+        std::fprintf(logFile, "Testing %s\n", label);
+        std::fflush(logFile);
+
+        PSECURITY_DESCRIPTOR descriptor = nullptr;
+        LPCWSTR acl = protectedAcl ? L"O:SYG:SYD:P(A;;GA;;;SY)" : L"O:SYG:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)";
+        Require(ConvertStringSecurityDescriptorToSecurityDescriptorW(acl, SDDL_REVISION_1,
+            &descriptor, nullptr), "ConvertStringSecurityDescriptor failed");
+
+        SECURITY_ATTRIBUTES security{sizeof(security), descriptor, TRUE};
+        const std::wstring prefix = L"\\\\.\\pipe\\EidProtectedIpcSmoke-" +
+            std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
+        Pipe request = CreatePipePair(prefix + L"-request", security, GENERIC_WRITE);
+        Pipe response = CreatePipePair(prefix + L"-reply", security, GENERIC_READ);
+        LocalFree(descriptor);
+        HANDLE child = Launch(dll, request.server, response.server);
+        CloseHandle(request.server);
+        CloseHandle(response.server);
+
+        if (protectedAcl)
+        {
+            CheckReply(response.client, 0, ERROR_SUCCESS);
+            const DWORD size = static_cast<DWORD>(frame.size());
+            DWORD written = 0;
+            Require(WriteFile(request.client, frame.data(), 9, &written, nullptr) && written == 9,
+                "writing the first fragment failed");
+            Require(WriteFile(request.client, frame.data() + 9, size - 9, &written, nullptr)
+                && written == size - 9, "writing the second fragment failed");
+            CloseHandle(request.client);
+            CheckReply(response.client, 1, expectedStatus);
+        }
+
+        Require(WaitForSingleObject(child, TimeoutMs) == WAIT_OBJECT_0, "rundll32 did not exit");
+        if (!protectedAcl)
+            CloseHandle(request.client);
+        DWORD pending = 0;
+        Require(!PeekNamedPipe(response.client, nullptr, 0, nullptr, &pending, nullptr)
+            && GetLastError() == ERROR_BROKEN_PIPE, "expected the reply pipe to close without additional bytes");
+
+        CloseHandle(child);
+        CloseHandle(response.client);
+    }
+}
+
+int wmain(int argc, wchar_t** argv)
+{
+    if (argc == 2 && std::wcscmp(argv[1], L"--check-admin-lock") == 0)
+        return CheckAdministratorLock();
+    if (argc != 3 || _wfopen_s(&logFile, argv[2], L"w") != 0)
+        return 2;
+
+    const std::vector<BYTE> inspect = InspectFrame();
+    RunExchange(argv[1], "valid inspect with a synthetic missing account", inspect, NERR_UserNotFound, true);
+    std::vector<BYTE> truncated = inspect;
+    truncated.pop_back();
+    RunExchange(argv[1], "truncated request", truncated, ERROR_INVALID_DATA, true);
+    std::vector<BYTE> trailing = inspect;
+    trailing.push_back(0);
+    RunExchange(argv[1], "valid frame followed by a trailing byte", trailing, ERROR_INVALID_DATA, true);
+    RunExchange(argv[1], "pipe ACL allows another principal", inspect, 0, false);
+
+    std::fprintf(logFile, "Protected enrollment Windows IPC smoke passed\n");
+    std::fclose(logFile);
+    return 0;
+}

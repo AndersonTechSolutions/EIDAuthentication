@@ -202,6 +202,7 @@
   <ItemGroup>
     <ClCompile Include="EIDAuthenticationPackage.cpp" />
     <ClCompile Include="EIDRundll32Commands.cpp" />
+    <ClCompile Include="ProtectedEnrollmentIpc.cpp" />
     <ClCompile Include="EIDSecuritySupportProvider.cpp" />
     <ClCompile Include="EIDSecuritySupportProviderUserMode.cpp" />
   </ItemGroup>
@@ -219,6 +220,8 @@
     </ProjectReference>
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="PinlessCardFile.h" />
+    <ClInclude Include="ProtectedEnrollmentFrame.h" />
     <ClInclude Include="resources.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

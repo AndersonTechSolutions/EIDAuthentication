@@ -11,6 +11,16 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: python3 EIDTest/autologon-simulation.py
+      - name: Test native enrollment parsers
+        run: |
+          g++ -std=c++11 -Wall -Wextra -Werror -pedantic EIDTest/PinlessCardFileTest.cpp -o "$RUNNER_TEMP/pinless-card-test"
+          "$RUNNER_TEMP/pinless-card-test"
+          g++ -std=c++11 -Wall -Wextra -Werror -pedantic EIDTest/ProtectedEnrollmentFrameTest.cpp -o "$RUNNER_TEMP/enrollment-frame-test"
+          "$RUNNER_TEMP/enrollment-frame-test"
+          g++ -std=c++11 -Wall -Wextra -Werror -pedantic EIDTest/ProtectedEnrollmentRecordTest.cpp -o "$RUNNER_TEMP/enrollment-record-test"
+          "$RUNNER_TEMP/enrollment-record-test"
+      - name: Test legacy transfer refusals
+        run: pwsh -NoProfile -File EIDTest/Test-LegacyCardTransfer.ps1 -Tool Tools/eid-autologon-pin.ps1
 
   build:
 
@@ -48,6 +58,20 @@ jobs:
   
       - name: Build app for release
         run: msbuild EIDCredentialProvider.sln -t:rebuild -property:Configuration=Release /p:Platform=x64
+
+      - name: Build protected enrollment IPC smoke test
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%I in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "EID_VS_INSTALL=%%I"
+          if not defined EID_VS_INSTALL exit /b 1
+          call "%EID_VS_INSTALL%\Common7\Tools\VsDevCmd.bat" -arch=amd64
+          if errorlevel 1 exit /b 1
+          cl.exe /nologo /W4 /EHsc /std:c++14 /Fe:"%RUNNER_TEMP%\ProtectedEnrollmentIpcSmoke.exe" /Fo:"%RUNNER_TEMP%\\" EIDTest\ProtectedEnrollmentIpcSmoke.cpp EIDCardLibrary\EnrollmentLock.cpp
+
+      - name: Smoke test the SYSTEM-only enrollment IPC
+        run: |
+          & .\EIDTest\RunProtectedEnrollmentIpcSmoke.ps1 -Executable "$env:RUNNER_TEMP\ProtectedEnrollmentIpcSmoke.exe" -Dll x64\Release\EIDAuthenticationPackage.dll
+          & "$env:RUNNER_TEMP\ProtectedEnrollmentIpcSmoke.exe" --check-admin-lock
 
       - name: Create nsis installer
         uses: joncloud/makensis-action@v5.0

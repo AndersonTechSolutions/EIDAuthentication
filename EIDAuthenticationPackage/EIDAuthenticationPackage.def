@@ -12,6 +12,7 @@ ClearUserAutoLogonPin
 RemoveUserCard
 ExportUserCard
 ImportUserCard
+ProtectedEnrollmentV1
 LsaApCallPackage
 LsaApCallPackagePassthrough
 LsaApCallPackageUntrusted

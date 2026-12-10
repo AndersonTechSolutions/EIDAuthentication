@@ -100,19 +100,13 @@ void PublishDefaultForTest() {
 """ + factory[start:end] + "\n}\n"
 
 
-def pin_selection_code():
+def credential_provider_code():
     credential = (tests.parent / "EIDCredentialProvider/CEIDCredential.cpp").read_text()
-    start = credential.index("        // auto logon : the PIN field")
-    end = credential.index("        // the fields to type", start)
-    authorization = re.search(r"^    const BOOL fAutoLogonAuthorized = .*;$", credential, re.M)[0]
-    authorization = authorization.replace("&_lAutoLogonAuthorized", "&tile._lAutoLogonAuthorized")
-    return function_definition(credential, "CEIDCredential::AuthorizeAutoLogon") + """
-bool UseStoredPinForTest(CEIDCredential& tile, PWSTR pwzPin) {
-    const DWORD _dwRid = 1;
-    const int _eMode = EidTileLogon;
-    PWSTR pwzAutoLogonPin = nullptr;
-    bool _fAutoLogonPinUsed = false;
-""" + authorization + "\n" + credential[start:end] + "    return _fAutoLogonPinUsed;\n}\n"
+    return "\n".join(function_definition(credential, name) for name in (
+        "CEIDCredential::AuthorizeAutoLogon", "SecureFreeString", "CEIDCredential::ClearPending", "CEIDCredential::CaptureEnrollmentAttempt",
+        "CEIDCredential::MatchesEnrollmentAttempt", "CEIDCredential::CompletePending",
+        "ReleaseEnrollmentLock", "CEIDCredential::GetSerialization", "CEIDCredential::ReportResult",
+    ))
 
 
 def simulate(source, include, code):
@@ -132,7 +126,7 @@ if __name__ == "__main__":
         "AutoLogonSimulation.cpp", "autologon-provider.inc",
         function_definition(provider, "CEIDProvider::Callback") + "\n"
         + function_definition(provider, "CEIDProvider::GetCredentialCount") + "\n"
-        + function_definition(provider, "CEIDProvider::GetCredentialAt") + "\n" + pin_selection_code(),
+        + function_definition(provider, "CEIDProvider::GetCredentialAt") + "\n" + credential_provider_code(),
     )
     retry_result = simulate(
         "AutoLogonRetrySimulation.cpp", "autologon-retry.inc", retry_code() + notifier_code() + pin_and_container_code() + default_container_code(),
