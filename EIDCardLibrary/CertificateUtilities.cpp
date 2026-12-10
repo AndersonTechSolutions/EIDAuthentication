@@ -25,6 +25,8 @@
 #include "Tracing.h"
 
 #pragma comment (lib,"Scarddlg")
+#pragma comment (lib,"Winscard")
+#pragma comment (lib,"Cryptui")
 #pragma comment (lib,"Rpcrt4")
 
 
