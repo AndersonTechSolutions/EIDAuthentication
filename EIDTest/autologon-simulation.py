@@ -20,7 +20,7 @@ def retry_code():
     end = factory.index("\tDWORD dwFlags = CRYPT_FIRST;", start)
     utils = (tests.parent / "EIDCardLibrary/CertificateUtilities.cpp").read_text()
     presence_check = function_definition(utils, "SchIsCardInReader")
-    return presence_check + """
+    return function_definition(utils, "SchContextMatchesReader") + "\n" + presence_check + """
 BOOL AcquireForTest(BOOL fTrackInsertion, USHORT ActivityCount) {
     HCRYPTPROV HCryptProv;
     BOOL bStatus;

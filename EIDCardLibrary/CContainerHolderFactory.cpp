@@ -116,6 +116,7 @@ BOOL CContainerHolderFactory<T>::ConnectNotificationGeneric(__in LPCTSTR szReade
 	// The PIV minidriver reports it as no card or a reset card instead of a sharing violation
 	DWORD dwError = 0;
 	BOOL fCardRemoved = FALSE;
+	BOOL fCardBusy = FALSE;
 	for (DWORD dwTry = 0; ; dwTry++)
 	{
 		bStatus = CryptAcquireContext(&HCryptProv,
@@ -128,8 +129,9 @@ BOOL CContainerHolderFactory<T>::ConnectNotificationGeneric(__in LPCTSTR szReade
 			break;
 		}
 		dwError = GetLastError();
-		if (dwTry >= 15 || (dwError != (DWORD) SCARD_E_SHARING_VIOLATION
-			&& dwError != (DWORD) SCARD_E_NO_SMARTCARD && dwError != (DWORD) SCARD_W_RESET_CARD))
+		fCardBusy = dwError == (DWORD) SCARD_E_SHARING_VIOLATION
+			|| dwError == (DWORD) SCARD_E_NO_SMARTCARD || dwError == (DWORD) SCARD_W_RESET_CARD;
+		if (dwTry >= 15 || !fCardBusy)
 		{
 			break;
 		}
@@ -151,8 +153,7 @@ BOOL CContainerHolderFactory<T>::ConnectNotificationGeneric(__in LPCTSTR szReade
 			EIDFree(szMainContainerName);
 			return FALSE;
 		}
-		// The readerless fallback can select a different card.
-		if (fTrackInsertion)
+		if (fTrackInsertion && fCardBusy)
 		{
 			EIDFree(szMainContainerName);
 			return FALSE;
@@ -166,6 +167,14 @@ BOOL CContainerHolderFactory<T>::ConnectNotificationGeneric(__in LPCTSTR szReade
 		if (!bStatus)
 		{
 			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"CryptAcquireContext 2 0x%08x",GetLastError());
+			EIDFree(szMainContainerName);
+			return FALSE;
+		}
+		// The default context can belong to a different reader.
+		if (fTrackInsertion && !SchContextMatchesReader(HCryptProv, szReaderName))
+		{
+			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Default card context did not identify reader %s",szReaderName);
+			CryptReleaseContext(HCryptProv,0);
 			EIDFree(szMainContainerName);
 			return FALSE;
 		}

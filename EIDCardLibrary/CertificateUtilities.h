@@ -23,6 +23,7 @@ PCCERT_CONTEXT SelectCertificateWithPrivateKey(HWND hWnd = NULL);
 BOOL AskForCard(LPWSTR szReader, DWORD ReaderLength,LPWSTR szCard,DWORD CardLength);
 
 BOOL SchGetProviderNameFromCardName(__in LPCTSTR szCardName, __out LPTSTR szProviderName, __out PDWORD pdwProviderNameLen);
+BOOL SchContextMatchesReader(__in HCRYPTPROV hProv, __in LPCTSTR szReaderName);
 BOOL SchIsCardInReader(__in LPCTSTR szReaderName, __in USHORT ActivityCount, __in BOOL fTrackInsertion);
 
 #define UI_CERTIFICATE_INFO_SAVEON_USERSTORE 0

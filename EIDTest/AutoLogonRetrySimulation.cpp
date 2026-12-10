@@ -1,15 +1,23 @@
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <cwchar>
 #include <string>
 #include <vector>
 
 #define __in
+#define UNICODE
+#define ARRAYSIZE(array) (sizeof(array) / sizeof((array)[0]))
 
 using DWORD = std::uint32_t;
 using LONG = std::int32_t;
 using USHORT = std::uint16_t;
 using BOOL = bool;
+using CHAR = char;
+using WCHAR = wchar_t;
+using PBYTE = unsigned char*;
 using LPCTSTR = const wchar_t*;
 using HCRYPTPROV = int;
 using SCARDCONTEXT = int;
@@ -26,6 +34,7 @@ constexpr DWORD NTE_BAD_KEYSET = 0x80090016;
 constexpr DWORD SCARD_S_SUCCESS = 0, SCARD_SCOPE_USER = 0;
 constexpr DWORD SCARD_STATE_UNAWARE = 0;
 constexpr DWORD SCARD_STATE_EMPTY = 16, SCARD_STATE_PRESENT = 32;
+constexpr DWORD PP_SMARTCARD_READER = 43, CP_ACP = 0;
 constexpr DWORD PROV_RSA_FULL = 1, CRYPT_SILENT = 64;
 constexpr int WINEVENT_LEVEL_INFO = 0, WINEVENT_LEVEL_WARNING = 1;
 
@@ -54,6 +63,7 @@ struct SimulatedCard {
     bool checkedWrongReader = false;
     bool alternateReaderAvailable = false;
     DWORD replaceOnAcquisition = 0;
+    const char* fallbackReader = "PICC";
 };
 
 SimulatedCard card;
@@ -87,6 +97,21 @@ void Sleep(DWORD delay) { card.waitedMs += delay; }
 void EIDCardLibraryTrace(int, const wchar_t*, ...) {}
 void EIDFree(void*) {}
 void CryptReleaseContext(HCRYPTPROV, DWORD) {}
+BOOL CryptGetProvParam(HCRYPTPROV, DWORD parameter, PBYTE data, DWORD* length, DWORD) {
+    if (parameter != PP_SMARTCARD_READER || !card.fallbackReader) return false;
+    const auto size = std::strlen(card.fallbackReader) + 1;
+    if (size > *length) return false;
+    std::memcpy(data, card.fallbackReader, size);
+    *length = static_cast<DWORD>(size);
+    return true;
+}
+int MultiByteToWideChar(DWORD, DWORD, const char* input, int, WCHAR* output, int capacity) {
+    const std::string text(input);
+    if (text.size() >= static_cast<std::size_t>(capacity)) return 0;
+    std::copy(text.begin(), text.end(), output);
+    output[text.size()] = L'\0';
+    return static_cast<int>(text.size() + 1);
+}
 
 std::vector<Event> events;
 void Callback(Event event, LPCTSTR, LPCTSTR, USHORT) { events.push_back(event); }
@@ -134,8 +159,16 @@ int main() {
     switchedDuringAcquire.replaceOnAcquisition = 2;
     ExpectRetry("successful retry must still belong to the observed insertion",
         switchedDuringAcquire, false, 2, 200, 0);
-    ExpectRetry("ordinary acquisition failure stays reader-bound during an observed insertion",
-        {{NTE_BAD_KEYSET}}, false, 1, 0, 0);
+    SimulatedCard fallback{{NTE_BAD_KEYSET}};
+    fallback.alternateReaderAvailable = true;
+    ExpectRetry("ordinary fallback rejects a context reported on a different reader",
+        fallback, false, 1, 0, 1);
+    fallback.fallbackReader = nullptr;
+    ExpectRetry("ordinary fallback rejects a context with no reader identity",
+        fallback, false, 1, 0, 1);
+    fallback.fallbackReader = "ICC";
+    ExpectRetry("ordinary fallback accepts a context confirmed on the observed reader",
+        fallback, true, 1, 0, 1);
     ExpectRetry("legacy callers retain the ordinary CSP fallback",
         {{NTE_BAD_KEYSET}}, false, 1, 0, 1, FALSE, 0);
     switchedDuringAcquire.activity = 0;

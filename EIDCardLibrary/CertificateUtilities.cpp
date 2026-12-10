@@ -55,6 +55,27 @@ BOOL SchGetProviderNameFromCardName(__in LPCTSTR szCardName, __out LPTSTR szProv
 	return TRUE;
 }
 
+BOOL SchContextMatchesReader(__in HCRYPTPROV hProv, __in LPCTSTR szReaderName)
+{
+	CHAR szReader[1024] = {};
+	DWORD dwSize = ARRAYSIZE(szReader);
+	if (!CryptGetProvParam(hProv, PP_SMARTCARD_READER, (PBYTE)szReader, &dwSize, 0)
+		|| dwSize == 0 || dwSize > ARRAYSIZE(szReader) || szReader[dwSize - 1] != '\0')
+	{
+		return FALSE;
+	}
+#ifdef UNICODE
+	WCHAR szWideReader[ARRAYSIZE(szReader)];
+	if (!MultiByteToWideChar(CP_ACP, 0, szReader, -1, szWideReader, ARRAYSIZE(szWideReader)))
+	{
+		return FALSE;
+	}
+	return wcscmp(szWideReader, szReaderName) == 0;
+#else
+	return strcmp(szReader, szReaderName) == 0;
+#endif
+}
+
 BOOL SchIsCardInReader(__in LPCTSTR szReaderName, __in USHORT ActivityCount, __in BOOL fTrackInsertion)
 {
 	SCARDCONTEXT hSCardContext;
