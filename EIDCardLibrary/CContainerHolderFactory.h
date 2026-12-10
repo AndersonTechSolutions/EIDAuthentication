@@ -27,6 +27,7 @@ public:
 
 	HRESULT SetUsageScenario(__in CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus,__in DWORD dwFlags);
 	BOOL DisconnectNotification(__in LPCTSTR szReaderName);
+	// TRUE when the card added at least one credential
 	BOOL ConnectNotification(__in LPCTSTR szReaderName,__in LPCTSTR szCardName, __in USHORT ActivityCount);
 	BOOL CContainerHolderFactory<T>::CreateContainer(__in LPCTSTR szReaderName,__in LPCTSTR szCardName,
 															   __in LPCTSTR szProviderName, __in LPCTSTR szWideContainerName,

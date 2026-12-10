@@ -89,6 +89,10 @@ BOOL CContainerHolderFactory<T>::ConnectNotificationGeneric(__in LPCTSTR szReade
 	{
 		return FALSE;
 	}
+	// connects and removals come from one thread : the list grows only by this card
+	this->Lock();
+	size_t ulCredentialCount = _CredentialList.size();
+	this->Unlock();
 
 	size_t ulNameLen = _tcslen(szReaderName);
 	LPTSTR szMainContainerName = (LPTSTR) EIDAlloc((DWORD)(sizeof(TCHAR)*(ulNameLen + 6)));
@@ -107,7 +111,10 @@ BOOL CContainerHolderFactory<T>::ConnectNotificationGeneric(__in LPCTSTR szReade
 
 
 	// another application may hold the card exclusively right after its insertion
-	// (ex: a badge reader service) : retry for up to 3 seconds before giving up
+	// (ex: a badge reader service) : retry for up to 3 seconds before giving up.
+	// The PIV minidriver reports it as no card or a reset card instead of a sharing violation
+	DWORD dwError = 0;
+	BOOL fCardRemoved = FALSE;
 	for (DWORD dwTry = 0; ; dwTry++)
 	{
 		bStatus = CryptAcquireContext(&HCryptProv,
@@ -115,16 +122,34 @@ BOOL CContainerHolderFactory<T>::ConnectNotificationGeneric(__in LPCTSTR szReade
 					szProviderName,
 					PROV_RSA_FULL,
 					CRYPT_SILENT);
-		if (bStatus || GetLastError() != (DWORD) SCARD_E_SHARING_VIOLATION || dwTry >= 15)
+		if (bStatus)
 		{
 			break;
 		}
-		EIDCardLibraryTrace(WINEVENT_LEVEL_INFO,L"CryptAcquireContext sharing violation - retry %d",dwTry);
+		dwError = GetLastError();
+		if (dwTry >= 15 || (dwError != (DWORD) SCARD_E_SHARING_VIOLATION
+			&& dwError != (DWORD) SCARD_E_NO_SMARTCARD && dwError != (DWORD) SCARD_W_RESET_CARD))
+		{
+			break;
+		}
+		EIDCardLibraryTrace(WINEVENT_LEVEL_INFO,L"CryptAcquireContext 0x%08x card busy - retry %d",dwError,dwTry);
 		Sleep(200);
+		if (!SchIsCardInReader(szReaderName))
+		{
+			fCardRemoved = TRUE;
+			break;
+		}
 	}
 	if (!bStatus)
 	{
-		EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"CryptAcquireContext 1 0x%08x",GetLastError());
+		EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"CryptAcquireContext 1 0x%08x",dwError);
+		if (fCardRemoved)
+		{
+			// the default container of the fallback would be the card of another reader
+			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Card removed from reader %s",szReaderName);
+			EIDFree(szMainContainerName);
+			return FALSE;
+		}
 		// for the spanish EID
 		bStatus = CryptAcquireContext(&HCryptProv,
 				NULL,
@@ -225,7 +250,10 @@ BOOL CContainerHolderFactory<T>::ConnectNotificationGeneric(__in LPCTSTR szReade
 	}
 	CryptReleaseContext(HCryptProv,0);
 	EIDFree(szMainContainerName);
-	return TRUE;
+	this->Lock();
+	BOOL fCredentialAdded = _CredentialList.size() > ulCredentialCount;
+	this->Unlock();
+	return fCredentialAdded;
 }
 
 template <typename T>

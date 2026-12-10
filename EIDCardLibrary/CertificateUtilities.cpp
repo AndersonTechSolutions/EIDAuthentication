@@ -55,6 +55,29 @@ BOOL SchGetProviderNameFromCardName(__in LPCTSTR szCardName, __out LPTSTR szProv
 	return TRUE;
 }
 
+BOOL SchIsCardInReader(__in LPCTSTR szReaderName)
+{
+	SCARDCONTEXT hSCardContext;
+	LONG lCardStatus;
+	lCardStatus = SCardEstablishContext(SCARD_SCOPE_USER,NULL,NULL,&hSCardContext);
+	if (SCARD_S_SUCCESS != lCardStatus)
+	{
+		EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"SCardEstablishContext 0x%08x",lCardStatus);
+		return FALSE;
+	}
+	SCARD_READERSTATE ReaderState = {0};
+	ReaderState.szReader = szReaderName;
+	ReaderState.dwCurrentState = SCARD_STATE_UNAWARE;
+	lCardStatus = SCardGetStatusChange(hSCardContext, 0, &ReaderState, 1);
+	SCardReleaseContext(hSCardContext);
+	if (SCARD_S_SUCCESS != lCardStatus)
+	{
+		EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"SCardGetStatusChange 0x%08x",lCardStatus);
+		return FALSE;
+	}
+	return (ReaderState.dwEventState & SCARD_STATE_PRESENT) != 0;
+}
+
 // the string must be freed using RpcStringFree
 PTSTR GetUniqueIDString()
 {

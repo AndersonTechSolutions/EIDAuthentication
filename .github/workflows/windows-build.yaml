@@ -6,6 +6,12 @@ on:
     branches: ['feature/**']
   workflow_dispatch:
 jobs:
+  autologon-simulation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: python3 EIDTest/autologon-simulation.py
+
   build:
 
     runs-on: windows-latest

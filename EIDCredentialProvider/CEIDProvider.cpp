@@ -59,7 +59,6 @@ CEIDProvider::CEIDProvider():
     _pMessageCredential = NULL;
 	_pSmartCardConnectionNotifier = NULL;
 	_fDontShowAnything = FALSE;
-	_lAutoLogonArmed = 0;
 }
 
 CEIDProvider::~CEIDProvider()
@@ -92,14 +91,29 @@ void CEIDProvider::Callback(EID_CREDENTIAL_PROVIDER_READER_STATE Message, __in L
 				_pcpe->CredentialsChanged(_upAdviseContext);
 				Sleep(100);
 			}
-			_CredentialList.ConnectNotification(szReader,szCardName,ActivityCount);
+			BOOL fCredentialAdded = _CredentialList.ConnectNotification(szReader,szCardName,ActivityCount);
 			if (_pMessageCredential) _pMessageCredential->SetStatus(EndReading);
 			// auto logon only when the user inserts the card : a card left in the reader
 			// must not unlock the session again as soon as it is locked
-			if (Message == EIDCPRSConnecting && GetPolicyValue(AutoLogonOnCardInsert))
+			if (GetPolicyValue(AutoLogonOnCardInsert))
 			{
-				EIDCardLibraryTrace(WINEVENT_LEVEL_INFO,L"Auto logon armed");
-				InterlockedExchange(&_lAutoLogonArmed, 1);
+				if (Message != EIDCPRSConnecting)
+				{
+					EIDCardLibraryTrace(WINEVENT_LEVEL_INFO,L"Auto logon not armed: card already in reader %s",szReader);
+				}
+				else if (!fCredentialAdded)
+				{
+					EIDCardLibraryTrace(WINEVENT_LEVEL_INFO,L"Auto logon not armed: no credential on reader %s",szReader);
+				}
+				else
+				{
+					// one pending insertion per reader : a card seen on another reader
+					// (ex: the tap pad over the contact slot) can't replace this one
+					_CredentialList.Lock();
+					_AutoLogonPendingReaders.insert(szReader);
+					_CredentialList.Unlock();
+					EIDCardLibraryTrace(WINEVENT_LEVEL_INFO,L"Auto logon armed by reader %s",szReader);
+				}
 			}
 			
 			if (_pcpe != NULL)
@@ -109,7 +123,20 @@ void CEIDProvider::Callback(EID_CREDENTIAL_PROVIDER_READER_STATE Message, __in L
 		}
 		break;
 	case EIDCPRSDisconnected:
-		InterlockedExchange(&_lAutoLogonArmed, 0);
+		// first and in one step : no LogonUI enumeration may see this reader's insertion
+		// still pending, neither with the removed card nor with the cards left
+		_CredentialList.Lock();
+		_CredentialList.DisconnectNotification(szReader);
+		if (_AutoLogonPendingReaders.erase(szReader))
+		{
+			EIDCardLibraryTrace(WINEVENT_LEVEL_INFO,L"Auto logon disarmed: card removed from reader %s",szReader);
+		}
+		if (!_AutoLogonPendingReaders.empty() && !_CredentialList.HasContainerHolder())
+		{
+			_AutoLogonPendingReaders.clear();
+			EIDCardLibraryTrace(WINEVENT_LEVEL_INFO,L"Auto logon disarmed: no credential left");
+		}
+		_CredentialList.Unlock();
 		if (_pMessageCredential) 
 		{
 			_pMessageCredential->SetStatus(Reading);
@@ -120,7 +147,6 @@ void CEIDProvider::Callback(EID_CREDENTIAL_PROVIDER_READER_STATE Message, __in L
 			_pcpe->CredentialsChanged(_upAdviseContext);
 			Sleep(100);
 		}		
-		_CredentialList.DisconnectNotification(szReader);
 		if (_pMessageCredential) _pMessageCredential->SetStatus(EndReading);
 		
 		if (_pcpe != NULL)
@@ -405,28 +431,40 @@ HRESULT CEIDProvider::GetCredentialCount(
     )
 {
 	BOOL fAutoLogon = FALSE;
+	_CredentialList.Lock();
+	BOOL fPending = !_AutoLogonPendingReaders.empty();
 	if (_fDontShowAnything)
 	{
 		*pdwDefault = CREDENTIAL_PROVIDER_NO_DEFAULT;
 		*pdwCount = 0;
+		if (fPending) EIDCardLibraryTrace(WINEVENT_LEVEL_INFO,L"Auto logon skipped: tiles hidden");
 	}
 	else
 	{
-		_CredentialList.Lock();
 		if (_CredentialList.HasContainerHolder())
 		{
 			*pdwCount = _CredentialList.ContainerHolderCount();
 			if (*pdwCount > 1)
 			{
 				*pdwDefault = CREDENTIAL_PROVIDER_NO_DEFAULT;
+				// still pending : removing the other cards gives the insertion its attempt
+				if (fPending) EIDCardLibraryTrace(WINEVENT_LEVEL_INFO,L"Auto logon skipped: %d credentials",*pdwCount);
 			}
 			else
 			{
 				*pdwDefault = 0;
-				// one attempt per insertion : a wrong stored PIN must not lock the card
-				if ((_cpus == CPUS_LOGON || _cpus == CPUS_UNLOCK_WORKSTATION)
-					&& InterlockedExchange(&_lAutoLogonArmed, 0) == 1)
+				if (_cpus != CPUS_LOGON && _cpus != CPUS_UNLOCK_WORKSTATION)
 				{
+					if (fPending) EIDCardLibraryTrace(WINEVENT_LEVEL_INFO,L"Auto logon skipped: scenario %d",_cpus);
+				}
+				else if (!fPending)
+				{
+					EIDCardLibraryTrace(WINEVENT_LEVEL_INFO,L"Auto logon skipped: not armed");
+				}
+				else
+				{
+					// one attempt per insertion : a wrong stored PIN must not lock the card
+					_AutoLogonPendingReaders.clear();
 					CEIDCredential* pCredential = _CredentialList.GetContainerHolderAt(0);
 					fAutoLogon = pCredential && pCredential->HasAutoLogonPin();
 					EIDCardLibraryTrace(WINEVENT_LEVEL_INFO,L"Auto logon %s", fAutoLogon ? L"submitted" : L"skipped: no PIN stored");
@@ -449,8 +487,8 @@ HRESULT CEIDProvider::GetCredentialCount(
 			if (!_pMessageCredential) *pdwCount = 0;
 			*pdwDefault = CREDENTIAL_PROVIDER_NO_DEFAULT;
 		}
-		_CredentialList.Unlock();
 	}
+	_CredentialList.Unlock();
     *pbAutoLogonWithDefault = fAutoLogon;
 	//EIDCardLibraryTrace(WINEVENT_LEVEL_INFO,L"pdwCount %d, pdwDefault %d", *pdwCount, *pdwDefault);
     return S_OK;

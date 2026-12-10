@@ -4,10 +4,10 @@
 #include <set>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <string>
 #include <vector>
 using DWORD = unsigned long;
-using LONG = long;
 using BOOL = bool;
 using HRESULT = long;
 using LPCTSTR = const wchar_t*;
@@ -33,12 +33,10 @@ void EIDCardLibraryTrace(int, const wchar_t* format, ...) {
     trace = message;
 }
 void Sleep(int) {}
-long InterlockedExchange(volatile LONG* value, LONG replacement) {
-    const auto old = *value;
-    *value = replacement;
-    return old;
-}
-struct CredentialEvents { void CredentialsChanged(int) {} };
+struct CredentialEvents {
+    std::function<void()> onChanged;
+    void CredentialsChanged(int) { onChanged(); }
+};
 struct MessageCredential {
     void SetStatus(int) {}
     void IncreaseSmartCardCount() {}
@@ -83,8 +81,7 @@ struct CEIDProvider {
     int _upAdviseContext = 0;
     int _cpus = CPUS_UNLOCK_WORKSTATION;
     bool _fDontShowAnything = false;
-    LONG _lAutoLogonArmed = 0;
-    std::set<std::wstring> _armedReaders;
+    std::set<std::wstring> _AutoLogonPendingReaders;
 };
 
 #include "autologon-provider.inc"
@@ -120,7 +117,7 @@ int main() {
     CEIDProvider twoCards;
     twoCards.Callback(EIDCPRSConnecting, L"ICC", L"card", 1);
     twoCards.Callback(EIDCPRSConnecting, L"PICC", L"card", 2);
-    ExpectEnumeration(twoCards, 2, false, L"count > 1", "two credentials prevent auto logon");
+    ExpectEnumeration(twoCards, 2, false, L"2 credentials", "two credentials prevent auto logon");
     twoCards.Callback(EIDCPRSDisconnected, L"PICC", nullptr, 0);
     ExpectEnumeration(twoCards, 1, true, L"submitted", "removing a second credential preserves ICC insertion");
 
@@ -129,6 +126,21 @@ int main() {
     removed.Callback(EIDCPRSConnecting, L"ICC", L"card", 2);
     removed.Callback(EIDCPRSDisconnected, L"ICC", nullptr, 0);
     ExpectEnumeration(removed, 1, false, L"not armed", "ICC removal cannot submit the startup PICC credential");
+
+    CEIDProvider removalNotification;
+    removalNotification.Callback(EIDCPRSConnecting, L"ICC", L"card", 1);
+    CredentialEvents events{[&] {
+        DWORD count, selected;
+        BOOL submit;
+        removalNotification.GetCredentialCount(&count, &selected, &submit);
+        if (submit) {
+            std::fputs("FAIL enumeration during removal submitted the removed credential\n", stderr);
+            std::exit(1);
+        }
+    }};
+    removalNotification._pcpe = &events;
+    removalNotification.Callback(EIDCPRSDisconnected, L"ICC", nullptr, 0);
+    std::puts("PASS enumeration during removal cannot submit the removed credential");
 
     CEIDProvider startup;
     startup.Callback(EIDCPRSConnectingAtStartup, L"ICC", L"card", 1);

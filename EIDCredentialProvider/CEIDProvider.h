@@ -21,6 +21,8 @@
 #define WIN32_NO_STATUS
 #include <windows.h>
 #include <tchar.h>
+#include <set>
+#include <string>
 
 #include <credentialprovider.h>
 
@@ -115,8 +117,10 @@ private:
     CREDENTIAL_PROVIDER_USAGE_SCENARIO      _cpus;
 	DWORD									_dwFlags;
 	BOOL									_fDontShowAnything;
-	// set by a card insertion when AutoLogonOnCardInsert is enabled, consumed by GetCredentialCount
-	volatile LONG							_lAutoLogonArmed;
+	// readers whose card insertion created a credential while AutoLogonOnCardInsert is enabled.
+	// Guarded by the _CredentialList lock : pruned with the removal of the reader's credentials,
+	// consumed by GetCredentialCount
+	std::set<std::wstring>					_AutoLogonPendingReaders;
 	CContainerHolderFactory<CEIDCredential>	_CredentialList;
 	CSmartCardConnectionNotifier*			_pSmartCardConnectionNotifier;
 };

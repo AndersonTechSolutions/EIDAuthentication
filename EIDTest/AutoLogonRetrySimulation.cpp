@@ -4,24 +4,24 @@
 #include <string>
 #include <vector>
 
+#define __in
+
 using DWORD = std::uint32_t;
 using LONG = std::int32_t;
 using USHORT = std::uint16_t;
-using ULONGLONG = std::uint64_t;
 using BOOL = bool;
 using LPCTSTR = const wchar_t*;
-using LPTSTR = wchar_t*;
 using HCRYPTPROV = int;
 using SCARDCONTEXT = int;
 
 constexpr bool TRUE = true, FALSE = false;
-constexpr DWORD NO_ERROR = 0, ERROR_SUCCESS = 0;
+constexpr DWORD ERROR_SUCCESS = 0;
 constexpr DWORD SCARD_E_SHARING_VIOLATION = 0x8010000b;
 constexpr DWORD SCARD_E_NO_SMARTCARD = 0x8010000c;
 constexpr DWORD SCARD_W_RESET_CARD = 0x80100068;
 constexpr DWORD NTE_BAD_KEYSET = 0x80090016;
-constexpr DWORD SCARD_S_SUCCESS = 0, SCARD_SCOPE_USER = 0, SCARD_SCOPE_SYSTEM = 2;
-constexpr DWORD SCARD_STATE_UNAWARE = 0, SCARD_STATE_UNKNOWN = 4, SCARD_STATE_UNAVAILABLE = 8;
+constexpr DWORD SCARD_S_SUCCESS = 0, SCARD_SCOPE_USER = 0;
+constexpr DWORD SCARD_STATE_UNAWARE = 0;
 constexpr DWORD SCARD_STATE_EMPTY = 16, SCARD_STATE_PRESENT = 32;
 constexpr DWORD PROV_RSA_FULL = 1, CRYPT_SILENT = 64;
 constexpr int WINEVENT_LEVEL_INFO = 0, WINEVENT_LEVEL_WARNING = 1;
@@ -68,9 +68,7 @@ LONG SCardGetStatusChange(SCARDCONTEXT, DWORD, SCARD_READERSTATE* state, DWORD) 
 }
 LONG SCardReleaseContext(SCARDCONTEXT) { return SCARD_S_SUCCESS; }
 DWORD GetLastError() { return card.lastError; }
-void SetLastError(DWORD error) { card.lastError = error; }
 void Sleep(DWORD delay) { card.waitedMs += delay; }
-ULONGLONG GetTickCount64() { return card.waitedMs; }
 void EIDCardLibraryTrace(int, const wchar_t*, ...) {}
 void EIDFree(void*) {}
 
