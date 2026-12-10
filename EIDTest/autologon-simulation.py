@@ -79,6 +79,38 @@ BOOL ReopenForTest() {
 """ + factory[start:end] + " { return TRUE; }\n    return FALSE;\n}\n"
 
 
+def default_container_code():
+    start = factory.index("\tif (dwFlags == CRYPT_FIRST")
+    end = factory.index("\n\tCryptReleaseContext(HCryptProv", start)
+    return """
+void PublishDefaultForTest() {
+    constexpr HCRYPTPROV HCryptProv = 1;
+    HCRYPTPROV hProv = 0;
+    HCRYPTKEY hKey = 0;
+    constexpr DWORD dwFlags = CRYPT_FIRST, dwKeyNumMax = 1;
+    constexpr DWORD pKeySpecs[] = {AT_KEYEXCHANGE};
+    constexpr USHORT ActivityCount = 9;
+    constexpr BOOL fTrackInsertion = TRUE;
+    LPCTSTR szReaderName = L"ICC";
+    LPCTSTR szCardName = L"card";
+    LPCTSTR szProviderName = L"provider";
+    LPCTSTR szMainContainerName = L"reader-only";
+""" + factory[start:end] + "\n}\n"
+
+
+def pin_selection_code():
+    credential = (tests.parent / "EIDCredentialProvider/CEIDCredential.cpp").read_text()
+    start = credential.index("        // auto logon : the PIN field")
+    end = credential.index("        // the fields to type", start)
+    return """
+bool UseStoredPinForTest(CEIDCredential& tile, PWSTR pwzPin) {
+    const DWORD _dwRid = 1;
+    const int _eMode = EidTileLogon;
+    PWSTR pwzAutoLogonPin = nullptr;
+    bool _fAutoLogonPinUsed = false;
+""" + credential[start:end] + "    return _fAutoLogonPinUsed;\n}\n"
+
+
 def simulate(source, include, code):
     with tempfile.TemporaryDirectory() as temp:
         (Path(temp) / include).write_text(code)
@@ -96,9 +128,9 @@ if __name__ == "__main__":
         "AutoLogonSimulation.cpp", "autologon-provider.inc",
         function_definition(provider, "CEIDProvider::Callback") + "\n"
         + function_definition(provider, "CEIDProvider::GetCredentialCount") + "\n"
-        + function_definition(provider, "CEIDProvider::GetCredentialAt"),
+        + function_definition(provider, "CEIDProvider::GetCredentialAt") + "\n" + pin_selection_code(),
     )
     retry_result = simulate(
-        "AutoLogonRetrySimulation.cpp", "autologon-retry.inc", retry_code() + notifier_code() + pin_and_container_code(),
+        "AutoLogonRetrySimulation.cpp", "autologon-retry.inc", retry_code() + notifier_code() + pin_and_container_code() + default_container_code(),
     )
     raise SystemExit(provider_result or retry_result)

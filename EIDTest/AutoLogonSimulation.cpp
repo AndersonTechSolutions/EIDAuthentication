@@ -57,6 +57,13 @@ struct CEIDCredential : ICredentialProviderCredential {
     CContainer container;
     bool hasPin;
     CEIDCredential(LPCTSTR reader, bool pin) : container{reader}, hasPin(pin) {}
+    bool authorized = false;
+    void AuthorizeAutoLogon() { authorized = true; }
+    bool ConsumeAutoLogonAuthorization() {
+        const bool result = authorized;
+        authorized = false;
+        return result;
+    }
     void AddRef() {}
     void Release() {}
     HRESULT QueryInterface(int, void** out) {
@@ -102,6 +109,16 @@ struct CEIDProvider {
     std::set<std::wstring> _AutoLogonPendingReaders;
 };
 
+constexpr int EidTileLogon = 0, EidTileEnroll = 1;
+using PWSTR = wchar_t*;
+unsigned pinReads = 0;
+bool EIDGetAutoLogonPin(DWORD, PWSTR* result) {
+    static wchar_t fixture[] = L"fixture";
+    ++pinReads;
+    *result = fixture;
+    return true;
+}
+
 #include "autologon-provider.inc"
 
 void ExpectEnumeration(CEIDProvider& provider, DWORD expectedCount, BOOL expectedSubmit,
@@ -125,6 +142,14 @@ int main() {
     CEIDProvider exchange;
     exchange.Callback(EIDCPRSConnecting, L"ICC", L"card", 1);
     ExpectEnumeration(exchange, 1, true, L"submitted", "original tile is approved");
+    auto& approved = *exchange._CredentialList.GetContainerHolderAt(0);
+    CEIDCredential startupTile(L"PICC", true);
+    if (UseStoredPinForTest(startupTile, nullptr) ||
+        !UseStoredPinForTest(approved, nullptr) || UseStoredPinForTest(approved, nullptr) ||
+        pinReads != 1) {
+        std::fputs("FAIL saved PIN must be read once for the authorized tile only\n", stderr);
+        return 1;
+    }
     ICredentialProviderCredential* tile = nullptr;
     if (!SUCCEEDED(exchange.GetCredentialAt(0, &tile)) ||
         tile != exchange._CredentialList.GetContainerHolderAt(0)) {

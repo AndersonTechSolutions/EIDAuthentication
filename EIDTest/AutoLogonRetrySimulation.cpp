@@ -9,6 +9,7 @@
 
 #define __in
 #define UNICODE
+#define LPBYTE PBYTE
 #define _T(text) L##text
 #define __out
 #define __in_opt
@@ -47,7 +48,8 @@ constexpr DWORD NTE_BAD_KEYSET = 0x80090016;
 constexpr DWORD SCARD_S_SUCCESS = 0, SCARD_SCOPE_USER = 0;
 constexpr DWORD SCARD_STATE_UNAWARE = 0;
 constexpr DWORD SCARD_STATE_EMPTY = 16, SCARD_STATE_PRESENT = 32;
-constexpr DWORD PP_SMARTCARD_READER = 43, CP_ACP = 0;
+constexpr DWORD PP_SMARTCARD_READER = 43, PP_CONTAINER = 6, CRYPT_FIRST = 1, CP_ACP = 0;
+constexpr DWORD KP_CERTIFICATE = 26;
 constexpr DWORD PROV_RSA_FULL = 1, CRYPT_SILENT = 64;
 constexpr int WINEVENT_LEVEL_INFO = 0, WINEVENT_LEVEL_WARNING = 1, WINEVENT_LEVEL_VERBOSE = 2;
 constexpr DWORD CERT_KEY_PROV_INFO_PROP_ID = 2, AT_KEYEXCHANGE = 1, AT_SIGNATURE = 2;
@@ -103,6 +105,15 @@ bool pinTest = false;
 bool certificateAcquires = true;
 bool certificateMatches = true;
 bool namedCertificateAcquires = false;
+bool readerDefaultAcquires = false;
+HCRYPTPROV publishedContext = 0;
+std::wstring publishedContainer;
+BOOL CreateItemFromCertificateBlob(HCRYPTPROV context, LPCTSTR, LPCTSTR, LPCTSTR, LPCTSTR name,
+                                   DWORD, USHORT, PBYTE, DWORD, BOOL) {
+    publishedContext = context;
+    publishedContainer = name;
+    return context != 0;
+}
 BOOL CryptExportPublicKeyInfo(HCRYPTPROV, DWORD, DWORD, PCERT_PUBLIC_KEY_INFO, DWORD* size) {
     *size = sizeof(CERT_PUBLIC_KEY_INFO);
     return TRUE;
@@ -154,6 +165,10 @@ BOOL CryptAcquireContext(HCRYPTPROV* prov, LPCTSTR container, LPCTSTR, DWORD, DW
         return pinTest || card.alternateReaderAvailable;
     }
     if (pinTest) {
+        if (readerDefaultAcquires && std::wstring(container) == LR"(\.\ICC\)") {
+            *prov = 1;
+            return true;
+        }
         if (!namedCertificateAcquires || std::wstring(container) != L"native") return false;
         *prov = 1;
         return true;
@@ -183,10 +198,12 @@ void EIDCardLibraryTrace(int, const wchar_t*, ...) {}
 void EIDFree(void* ptr) { if (pinTest) std::free(ptr); }
 void CryptReleaseContext(HCRYPTPROV, DWORD) {}
 BOOL CryptGetProvParam(HCRYPTPROV, DWORD parameter, PBYTE data, DWORD* length, DWORD) {
-    if (parameter != PP_SMARTCARD_READER || !card.fallbackReader) return false;
-    const auto size = std::strlen(card.fallbackReader) + 1;
+    const char* value = parameter == PP_SMARTCARD_READER ? card.fallbackReader :
+        parameter == PP_CONTAINER ? "piv-key" : nullptr;
+    if (!value) return false;
+    const auto size = std::strlen(value) + 1;
     if (size > *length) return false;
-    std::memcpy(data, card.fallbackReader, size);
+    std::memcpy(data, value, size);
     *length = static_cast<DWORD>(size);
     return true;
 }
@@ -294,6 +311,11 @@ int main() {
         std::puts("PASS legacy lookup accepts the expected reader");
     }
     nativeVendorOnly = false;
+    PublishDefaultForTest();
+    if (publishedContext != 1 || publishedContainer != L"piv-key") {
+        std::fputs("FAIL default-only tile must retain the provider and exact container name\n", stderr);
+        allPassed = false;
+    }
     pinTest = true;
     CStoredCredentialManager manager;
     BYTE challenge[1] = {0};
@@ -343,5 +365,10 @@ int main() {
     checkPin("replacement on the same reader never receives the PIN", false);
     card.activity = 9;
     checkPin("matching certificate, reader and insertion can present the PIN", true);
+    namedCertificateAcquires = false;
+    readerDefaultAcquires = true;
+    checkPin("PIV sign-in recovers an unavailable recorded container on the same reader", true);
+    certificateMatches = false;
+    checkPin("reader recovery never presents a PIN to a different key", false);
     return allPassed ? 0 : 1;
 }
