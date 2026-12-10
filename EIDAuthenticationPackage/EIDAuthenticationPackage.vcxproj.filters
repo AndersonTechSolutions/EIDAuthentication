@@ -20,6 +20,9 @@
     <ClCompile Include="EIDRundll32Commands.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="ProtectedEnrollmentIpc.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="EIDSecuritySupportProvider.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -39,6 +42,12 @@
     </ResourceCompile>
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="PinlessCardFile.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="ProtectedEnrollmentFrame.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="resources.h">
       <Filter>Header Files</Filter>
     </ClInclude>

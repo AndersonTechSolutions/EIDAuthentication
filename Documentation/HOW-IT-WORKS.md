@@ -74,11 +74,14 @@ the Disallowed store is the control. Blocking must be done on each PC that could
 ## Things to remember
 
 - With a PIN saved, **holding the card is enough to sign in** on that PC. Treat badges like keys.
-- A card works for **one Windows account** per PC. Enrolling a new card for an account replaces the old one.
+- A card works for **one Windows account** per PC. To replace a card from the lock screen, an
+  administrator first removes the old enrollment with `eid-autologon-pin.ps1 -RemoveCard -User <name>`.
+  This preserves the existing enrollment until an administrator explicitly removes it or a protected
+  import supplies its current revision.
 - UAC prompts do not get a card tile. Users type their password there.
-- Copying an enrolled card to other PCs is supported (`eid-autologon-pin.ps1 -ExportCard` / `-ImportCard`).
-  The sealed form can only be opened by the one target computer, once, within 30 minutes. Handle the export
-  file like a password.
+- Manual card copies use `eid-autologon-pin.ps1 -ExportCard -NoPin` and `-ImportCard`. The
+  employee types the PIN once on a destination without a saved or legacy fallback PIN. The native protected import interface accepts a PIN
+  over a local SYSTEM pipe and commits the credential and PIN in one LSA record.
 - Every sign-in, enrollment and PIN change is written to the Windows **Application** log, source
   `EIDAuthentication`. See the event table in the README.
 

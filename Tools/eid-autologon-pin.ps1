@@ -8,18 +8,16 @@
                  The user's next sign-in with card + PIN saves it again; to offboard,
                  unenroll the card as well.
   -RemoveCard -User  unenroll the card of an account and forget its PIN (offboarding, lost card)
-  -ExportCard -User -Path  copy an account's card enrollment and saved PIN to a file (-NoPin : without the PIN)
+  -ExportCard -User -Path -NoPin  copy an account's encrypted card credential without its saved PIN
   -ImportCard -Path [-User]  enroll that card on this computer from the file (default : the account in the file)
-                 The file holds the PIN : keep it admin-only, move it admin to admin, delete it after the import.
+                 The file must be certificate-only. The employee types their PIN at the target lock screen if prompted.
   -NewTransferKey  on the target computer : make its card transfer key and print the public part (EIDTKEY1:...)
-  -ExportCard -User -ToKey <EIDTKEY1:...> [-Path]  seal the copy for that computer only (prints it without -Path).
-                 A sealed copy can travel anywhere (chat, ticket, e-mail) : only the target computer opens it.
-  -ImportCard -Sealed <EIDSEALED1...> | -Path <file>  a sealed copy is opened with this computer's transfer key.
-                 The key is one-shot : deleted after the import, also when the import is refused (-KeepKey keeps it),
-                 and refused once older than -MaxKeyAgeMinutes (30). Prints "IMPORTED account=<name> cert=<SHA-1>".
+  -ExportCard -User -NoPin -ToKey <EIDTKEY1:...> [-Path]  seal a certificate-only copy for that key.
+                 This option supports existing compatible file consumers.
+  Sealed imports and transfers with a saved PIN require the protected enrollment broker.
   -RemoveTransferKey  delete this computer's transfer key (succeeds when there is none)
   Every refusal exits with code 1 and one line on stderr : "EIDAUTH-ERROR: <reason>".
-  -SetStation    set the fallback PIN shared by every badge (prompted, never on the command line)
+  -SetStation    set a fallback PIN for legacy enrollments (prompted, never on the command line)
   -ClearStation  remove the fallback PIN
   -Events        the audit trail (Application log, source EIDAuthentication)
 
@@ -30,11 +28,9 @@
   .\eid-autologon-pin.ps1 -List
   .\eid-autologon-pin.ps1 -Clear -User jdoe
   .\eid-autologon-pin.ps1 -Events -Last 50
-  .\eid-autologon-pin.ps1 -ExportCard -User ian -Path C:\Temp\ian.eidcard    (on the computer where ian enrolled)
+  .\eid-autologon-pin.ps1 -ExportCard -NoPin -User ian -Path C:\Temp\ian.eidcard    (on the computer where ian enrolled)
   .\eid-autologon-pin.ps1 -ImportCard -Path C:\Temp\ian.eidcard             (on each other computer)
   .\eid-autologon-pin.ps1 -NewTransferKey                                     (on the target : prints EIDTKEY1:...)
-  .\eid-autologon-pin.ps1 -ExportCard -User ian -ToKey EIDTKEY1:...           (on the source : prints EIDSEALED1...)
-  .\eid-autologon-pin.ps1 -ImportCard -Sealed EIDSEALED1...                   (on the target)
 #>
 #Requires -RunAsAdministrator
 [CmdletBinding(DefaultParameterSetName = 'List')]
@@ -67,6 +63,11 @@ $ErrorActionPreference = 'Stop'
 trap {
     [Console]::Error.WriteLine('EIDAUTH-ERROR: ' + ($_.Exception.Message -replace '\s+', ' ').Trim())
     exit 1
+}
+if ($ExportCard -and !$NoPin) { throw 'File exports require -NoPin.' }
+if ($ImportCard -and ($PSBoundParameters.ContainsKey('Sealed') -or $PSBoundParameters.ContainsKey('KeepKey') -or
+        $PSBoundParameters.ContainsKey('MaxKeyAgeMinutes'))) {
+    throw 'Sealed imports require the protected enrollment broker.'
 }
 $Dll = "$env:WINDIR\System32\EIDAuthenticationPackage.dll"
 
@@ -141,13 +142,6 @@ function Remove-TransferKey {
     $removed
 }
 
-function Open-TransferKey {
-    if (-not [System.Security.Cryptography.CngKey]::Exists($TransferKeyName, $Ksp, [System.Security.Cryptography.CngKeyOpenOptions]::MachineKey)) {
-        throw 'This computer has no transfer key: run -NewTransferKey here first.'
-    }
-    [System.Security.Cryptography.CngKey]::Open($TransferKeyName, $Ksp, [System.Security.Cryptography.CngKeyOpenOptions]::MachineKey)
-}
-
 function Protect-CardCopy([byte[]]$Plain, [string]$KeyText) {
     if ($KeyText -notmatch '^EIDTKEY1:([A-Za-z0-9+/=]+)$') { throw 'The -ToKey value is not an EIDTKEY1: key.' }
     $blob = [Convert]::FromBase64String($Matches[1])
@@ -168,41 +162,28 @@ function Protect-CardCopy([byte[]]$Plain, [string]$KeyText) {
     } finally { $aes.Dispose(); $rsa.Dispose(); $pub.Dispose() }
 }
 
-function Unprotect-CardCopy([string]$Text) {
-    $f = @{}
-    foreach ($part in ($Text.Trim() -split '\s+')) { if ($part -match '^(\w+)=(.+)$') { $f[$Matches[1]] = $Matches[2] } }
-    if (-not $Text.Trim().StartsWith('EIDSEALED1') -or -not ($f.wrap -and $f.iv -and $f.data -and $f.mac)) { throw 'Not a sealed card copy (EIDSEALED1).' }
-    $key = Open-TransferKey
-    $rsa = New-Object System.Security.Cryptography.RSACng($key)
-    $aes = [System.Security.Cryptography.Aes]::Create()
-    try {
-        $fp = Get-KeyFingerprint ($key.Export([System.Security.Cryptography.CngKeyBlobFormat]::GenericPublicBlob))
-        if ($f.key -ne $fp) { throw "This copy is sealed for another computer or an older key (key $($f.key), this computer $fp)." }
-        $record = Get-ItemProperty -Path $TransferKeyReg -ErrorAction SilentlyContinue
-        if (-not $record -or $record.Fingerprint -ne $fp) { throw 'The transfer key has no birth record: make a new one with -NewTransferKey.' }
-        $age = [DateTime]::UtcNow - [DateTime]::Parse($record.CreatedUtc, $null, [Globalization.DateTimeStyles]::RoundtripKind)
-        if ($age.TotalMinutes -gt $MaxKeyAgeMinutes -or $age.TotalMinutes -lt -5) {
-            throw "The transfer key is $([int]$age.TotalMinutes) minutes old (limit $MaxKeyAgeMinutes): make a new one with -NewTransferKey."
-        }
-        $keys = $rsa.Decrypt([Convert]::FromBase64String($f.wrap), [System.Security.Cryptography.RSAEncryptionPadding]::OaepSHA256)
-        $iv = [Convert]::FromBase64String($f.iv); $data = [Convert]::FromBase64String($f.data)
-        $expected = (New-Object System.Security.Cryptography.HMACSHA256(,[byte[]]$keys[32..63])).ComputeHash([byte[]]($iv + $data))
-        if ([Convert]::ToBase64String($expected) -ne $f.mac) { throw 'The sealed copy was changed or damaged (MAC mismatch).' }
-        $aes.KeySize = 256; $aes.Mode = 'CBC'; $aes.Padding = 'PKCS7'
-        $aes.Key = [byte[]]$keys[0..31]; $aes.IV = $iv
-        $aes.CreateDecryptor().TransformFinalBlock($data, 0, $data.Length)
-        [Array]::Clear($keys, 0, $keys.Length)
-    } finally { $aes.Dispose(); $rsa.Dispose(); $key.Dispose() }
-}
-
-# SHA-1 of the card certificate in a plain copy (EID_PRIVATE_DATA.Hash, bytes 16-35 of the credential)
+# Validate the file snapshot before copying anything into the native tool's private directory.
 function Get-CopyCertThumbprint([byte[]]$Copy) {
-    $text = [Text.Encoding]::ASCII.GetString($Copy)
-    $line = ($text -split "`r?`n") | Where-Object { $_ -like 'credential=*' } | Select-Object -First 1
-    if (-not $line) { throw 'The copy has no credential.' }
-    $data = [Convert]::FromBase64String($line.Substring(11))
-    if ($data.Length -lt 36) { throw 'The copy credential is too short.' }
-    (($data[16..35] | ForEach-Object { $_.ToString('X2') }) -join '')
+    if ($Copy.Length -eq 0 -or $Copy.Length -gt 65536) { throw 'Invalid card copy size.' }
+    $text = [Text.UTF8Encoding]::new($false, $true).GetString($Copy)
+    if ($text.IndexOf([char]0) -ge 0) { throw 'Invalid card copy.' }
+    if ($text.EndsWith("`r`n")) { $text = $text.Substring(0, $text.Length - 2) }
+    elseif ($text.EndsWith("`n")) { $text = $text.Substring(0, $text.Length - 1) }
+    $lines = $text -split "`r?`n"
+    if ($lines[0] -cne 'EIDCARD1') { throw 'Only certificate-only EIDCARD1 files can be imported.' }
+    $account = $null
+    $credential = $null
+    foreach ($line in $lines | Select-Object -Skip 1) {
+        if (!$account -and $line -cmatch '\Aaccount=([^\r\n]+)\z') { $account = $Matches[1] }
+        elseif (!$credential -and $line -cmatch '\Acredential=([A-Za-z0-9+/]+={0,2})\z') { $credential = $Matches[1] }
+        else { throw 'Only certificate-only EIDCARD1 files can be imported.' }
+    }
+    if (!$credential) { throw 'The copy has no credential.' }
+    $data = [Convert]::FromBase64String($credential)
+    try {
+        if ($data.Length -lt 36) { throw 'The copy credential is too short.' }
+        (($data[16..35] | ForEach-Object { $_.ToString('X2') }) -join '')
+    } finally { [Array]::Clear($data, 0, $data.Length) }
 }
 
 function Assert-LocalAccount([string]$Name) {
@@ -259,11 +240,11 @@ switch ($PSCmdlet.ParameterSetName) {
         $workDir = New-PrivateWorkDir
         try {
             $out = Join-Path $workDir 'card.eidcard'
-            $withPin = if ($NoPin) { '0' } else { '1' }
-            Invoke-AsSystem 'ExportUserCard' "set `"EID_AUTOLOGON_USER=$User`"&&set EID_AUTOLOGON_WITHPIN=$withPin&&set `"EID_AUTOLOGON_OUT=$out`"&&"
+            Invoke-AsSystem 'ExportUserCard' "set `"EID_AUTOLOGON_USER=$User`"&&set EID_AUTOLOGON_WITHPIN=0&&set `"EID_AUTOLOGON_OUT=$out`"&&"
             if (-not (Test-Path -LiteralPath $out)) { throw "No card to export for $User (not enrolled on this computer?)." }
             $hasPin = [bool](Select-String -LiteralPath $out -Pattern '^pin=' -Quiet)
-            $what = "the card of $User ($(if ($hasPin) { 'with' } else { 'without' }) the saved PIN)"
+            if ($hasPin) { throw 'The native tool returned an unexpected PIN-bearing file.' }
+            $what = "the certificate-only card of $User"
             if ($ToKey) {
                 $sealedText = Protect-CardCopy ([IO.File]::ReadAllBytes($out)) $ToKey
                 if ($Path) {
@@ -277,7 +258,6 @@ switch ($PSCmdlet.ParameterSetName) {
                 Copy-Item -LiteralPath $out -Destination $Path
                 Protect-AdminOnlyFile $Path
                 Write-Host "Exported $what to $Path."
-                if ($hasPin) { Write-Warning 'The file holds the PIN: keep it admin-only and delete it after the import, or use -ToKey.' }
             }
         } finally {
             Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -285,20 +265,13 @@ switch ($PSCmdlet.ParameterSetName) {
     }
     'ImportCard' {
         if ($User) { Assert-LocalAccount $User }
-        if (-not $Sealed -and -not $Path) { throw 'Give -Sealed <EIDSEALED1...> or -Path <file>.' }
-        if ($Path -and -not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "No file $Path" }
+        if (!$Path) { throw 'Give -Path for a certificate-only card copy.' }
+        if (!(Test-Path -LiteralPath $Path -PathType Leaf)) { throw "No file $Path" }
         $workDir = New-PrivateWorkDir
-        $usedKey = $false
         try {
             $in = Join-Path $workDir 'card.eidcard'
             $out = Join-Path $workDir 'result.txt'
-            if (-not $Sealed -and (Get-Content -LiteralPath $Path -TotalCount 1) -like 'EIDSEALED1*') { $Sealed = [IO.File]::ReadAllText($Path) }
-            if ($Sealed) {
-                $usedKey = $true
-                $plain = Unprotect-CardCopy $Sealed
-            } else {
-                $plain = [IO.File]::ReadAllBytes($Path)
-            }
+            $plain = [IO.File]::ReadAllBytes($Path)
             try {
                 $thumbprint = Get-CopyCertThumbprint $plain
                 [IO.File]::WriteAllBytes($in, $plain)
@@ -313,12 +286,10 @@ switch ($PSCmdlet.ParameterSetName) {
                 throw "Import refused: $result ($text). Check that the badge CA is trusted here and the card isn't enrolled for another account."
             }
             $account = $result.Substring(3).Trim()
-            Write-Host "Imported the card for $account. Inserting it at the lock screen now signs in without typing (see -Events)."
+            Write-Host "Imported the card for $account. Use the card at the lock screen and type its PIN if prompted (see -Events)."
             Write-Output "IMPORTED account=$account cert=$thumbprint"
         } finally {
             Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
-            # one-shot key : a forgotten -RemoveTransferKey or a captured copy can't be used later
-            if ($usedKey -and -not $KeepKey) { Remove-TransferKey | Out-Null }
         }
     }
     'NewTransferKey' {

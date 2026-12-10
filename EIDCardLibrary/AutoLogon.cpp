@@ -25,145 +25,24 @@
 #include "EidCardLibrary.h"
 #include "Tracing.h"
 #include "AutoLogon.h"
+#include "EnrollmentStorage.h"
 
 #pragma comment(lib,"advapi32")
 
 #include "GPO.h"
 
-#define AUTOLOGON_PIN_SECRET L"L$_EID_AutoLogonPin"
-#define AUTOLOGON_PIN_MAXLEN 64
-
-// secret of the computer, or of a user when dwRid != 0
-static VOID InitSecretName(__in DWORD dwRid, __out_ecount(64) PWSTR szName, __out PLSA_UNICODE_STRING plusSecretName)
-{
-	if (dwRid)
-	{
-		swprintf_s(szName, 64, L"%s_%08X", AUTOLOGON_PIN_SECRET, dwRid);
-	}
-	else
-	{
-		wcscpy_s(szName, 64, AUTOLOGON_PIN_SECRET);
-	}
-	plusSecretName->Buffer = szName;
-	plusSecretName->Length = (USHORT) (wcslen(szName) * sizeof(WCHAR));
-	plusSecretName->MaximumLength = plusSecretName->Length;
-}
-
 static BOOL StorePin(__in DWORD dwRid, __in_opt PCWSTR szPin)
 {
-	LSA_OBJECT_ATTRIBUTES ObjectAttributes;
-	LSA_HANDLE LsaPolicyHandle = NULL;
-	LSA_UNICODE_STRING lusSecretName;
-	LSA_UNICODE_STRING lusSecretData;
-	WCHAR szName[64];
-	NTSTATUS ntsResult;
-	DWORD dwError = 0;
-	BOOL fReturn = FALSE;
-	ZeroMemory(&ObjectAttributes, sizeof(ObjectAttributes));
-	__try
-	{
-		if (szPin && (wcslen(szPin) == 0 || wcslen(szPin) > AUTOLOGON_PIN_MAXLEN))
-		{
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Invalid PIN length");
-			dwError = ERROR_INVALID_PARAMETER;
-			__leave;
-		}
-		ntsResult = LsaOpenPolicy(NULL, &ObjectAttributes, POLICY_CREATE_SECRET, &LsaPolicyHandle);
-		if (STATUS_SUCCESS != ntsResult)
-		{
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by LsaOpenPolicy", ntsResult);
-			dwError = LsaNtStatusToWinError(ntsResult);
-			__leave;
-		}
-		InitSecretName(dwRid, szName, &lusSecretName);
-		if (szPin)
-		{
-			lusSecretData.Buffer = (PWSTR) szPin;
-			lusSecretData.Length = (USHORT) (wcslen(szPin) * sizeof(WCHAR));
-			lusSecretData.MaximumLength = lusSecretData.Length;
-			ntsResult = LsaStorePrivateData(LsaPolicyHandle, &lusSecretName, &lusSecretData);
-		}
-		else
-		{
-			ntsResult = LsaStorePrivateData(LsaPolicyHandle, &lusSecretName, NULL);
-		}
-		if (STATUS_SUCCESS != ntsResult && !(szPin == NULL && STATUS_OBJECT_NAME_NOT_FOUND == ntsResult))
-		{
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by LsaStorePrivateData", ntsResult);
-			dwError = LsaNtStatusToWinError(ntsResult);
-			__leave;
-		}
-		EIDCardLibraryTrace(WINEVENT_LEVEL_INFO,L"Auto logon PIN %s for rid 0x%x", szPin ? L"set" : L"cleared", dwRid);
-		fReturn = TRUE;
-	}
-	__finally
-	{
-		if (LsaPolicyHandle) LsaClose(LsaPolicyHandle);
-	}
-	SetLastError(dwError);
-	return fReturn;
+	const DWORD error = EIDStoreEnrollmentPin(dwRid, szPin);
+	SetLastError(error);
+	return error == ERROR_SUCCESS;
 }
 
 static BOOL RetrievePin(__in DWORD dwRid, __out PWSTR* pszPin)
 {
-	LSA_OBJECT_ATTRIBUTES ObjectAttributes;
-	LSA_HANDLE LsaPolicyHandle = NULL;
-	LSA_UNICODE_STRING lusSecretName;
-	PLSA_UNICODE_STRING pData = NULL;
-	WCHAR szName[64];
-	NTSTATUS ntsResult;
-	DWORD dwError = 0;
-	BOOL fReturn = FALSE;
-	ZeroMemory(&ObjectAttributes, sizeof(ObjectAttributes));
-	*pszPin = NULL;
-	__try
-	{
-		ntsResult = LsaOpenPolicy(NULL, &ObjectAttributes, POLICY_GET_PRIVATE_INFORMATION, &LsaPolicyHandle);
-		if (STATUS_SUCCESS != ntsResult)
-		{
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by LsaOpenPolicy", ntsResult);
-			dwError = LsaNtStatusToWinError(ntsResult);
-			__leave;
-		}
-		InitSecretName(dwRid, szName, &lusSecretName);
-		ntsResult = LsaRetrievePrivateData(LsaPolicyHandle, &lusSecretName, &pData);
-		if (STATUS_SUCCESS != ntsResult)
-		{
-			if (STATUS_OBJECT_NAME_NOT_FOUND != ntsResult)
-			{
-				EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by LsaRetrievePrivateData", ntsResult);
-			}
-			dwError = LsaNtStatusToWinError(ntsResult);
-			__leave;
-		}
-		if (!pData || pData->Length == 0 || pData->Length > AUTOLOGON_PIN_MAXLEN * sizeof(WCHAR))
-		{
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Invalid auto logon PIN");
-			dwError = ERROR_INVALID_DATA;
-			__leave;
-		}
-		*pszPin = (PWSTR) EIDAlloc(pData->Length + sizeof(WCHAR));
-		if (!*pszPin)
-		{
-			dwError = GetLastError();
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by EIDAlloc", dwError);
-			__leave;
-		}
-		memcpy(*pszPin, pData->Buffer, pData->Length);
-		(*pszPin)[pData->Length / sizeof(WCHAR)] = L'\0';
-		fReturn = TRUE;
-	}
-	__finally
-	{
-		if (pData)
-		{
-			SecureZeroMemory(pData->Buffer, pData->Length);
-			LsaFreeMemory(pData);
-		}
-		if (LsaPolicyHandle) LsaClose(LsaPolicyHandle);
-	}
-	SetLastError(dwError);
-	return fReturn;
+	const DWORD error = EIDLoadEnrollmentPin(dwRid, FALSE, pszPin);
+	SetLastError(error);
+	return error == ERROR_SUCCESS;
 }
 
 BOOL EIDSetAutoLogonPin(__in_opt PCWSTR szPin)
@@ -183,11 +62,9 @@ BOOL EIDSetUserAutoLogonPin(__in DWORD dwRid, __in_opt PCWSTR szPin)
 
 BOOL EIDGetAutoLogonPin(__in DWORD dwRid, __out PWSTR* pszPin)
 {
-	if (dwRid && RetrievePin(dwRid, pszPin))
-	{
-		return TRUE;
-	}
-	return RetrievePin(0, pszPin);
+	const DWORD error = EIDLoadEnrollmentPin(dwRid, TRUE, pszPin);
+	SetLastError(error);
+	return error == ERROR_SUCCESS;
 }
 
 BOOL EIDHasAutoLogonPin(__in DWORD dwRid)
@@ -206,6 +83,11 @@ VOID EIDLearnUserAutoLogonPin(__in DWORD dwRid, __in PCWSTR szPin)
 {
 	PWSTR szStoredPin = NULL;
 	if (!dwRid || !szPin || !szPin[0] || !GetPolicyValue(AutoLogonOnCardInsert))
+	{
+		return;
+	}
+	EnrollmentLock lock;
+	if (lock.Status() != ERROR_SUCCESS)
 	{
 		return;
 	}
@@ -244,43 +126,32 @@ BOOL EIDIsAutoLogonPinStored(__in DWORD dwRid)
 	return TRUE;
 }
 
-#define EID_STALE_KEY L"SOFTWARE\\EIDAuthentication\\StalePassword"
-
 BOOL EIDIsPasswordStale(__in DWORD dwRid)
 {
-	WCHAR szRid[9];
-	DWORD dwValue = 0, dwSize = sizeof(dwValue);
-	swprintf_s(szRid, ARRAYSIZE(szRid), L"%08X", dwRid);
-	if (ERROR_SUCCESS != RegGetValueW(HKEY_LOCAL_MACHINE, EID_STALE_KEY, szRid, RRF_RT_REG_DWORD, NULL, &dwValue, &dwSize))
-	{
-		return FALSE;
-	}
-	return dwValue != 0;
+	BOOL stale = TRUE;
+	const DWORD error = EIDLoadEnrollmentStale(dwRid, &stale);
+	SetLastError(error);
+	return stale;
 }
 
 VOID EIDSetPasswordStale(__in DWORD dwRid, __in BOOL fStale)
 {
-	WCHAR szRid[9];
-	LONG lStatus;
-	swprintf_s(szRid, ARRAYSIZE(szRid), L"%08X", dwRid);
-	if (fStale)
+	const DWORD error = EIDStoreEnrollmentStale(dwRid, fStale);
+	if (error != ERROR_SUCCESS)
 	{
-		DWORD dwValue = 1;
-		lStatus = RegSetKeyValueW(HKEY_LOCAL_MACHINE, EID_STALE_KEY, szRid, REG_DWORD, &dwValue, sizeof(dwValue));
+		EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Unable to set the stale flag of rid 0x%x : 0x%08x", dwRid, error);
 	}
-	else
-	{
-		lStatus = RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, EID_STALE_KEY, szRid);
-		if (ERROR_FILE_NOT_FOUND == lStatus) lStatus = ERROR_SUCCESS;
-	}
-	if (ERROR_SUCCESS != lStatus)
-	{
-		EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Unable to set the stale flag of rid 0x%x : 0x%08x", dwRid, lStatus);
-	}
+	SetLastError(error);
 }
 
 BOOL EIDForgetUserAutoLogonPin(__in DWORD dwRid)
 {
+	EnrollmentLock lock;
+	if (lock.Status() != ERROR_SUCCESS)
+	{
+		SetLastError(lock.Status());
+		return FALSE;
+	}
 	if (!dwRid || !EIDIsAutoLogonPinStored(dwRid))
 	{
 		return FALSE;

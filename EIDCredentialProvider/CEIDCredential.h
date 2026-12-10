@@ -172,7 +172,13 @@ class CEIDCredential : public ICredentialProviderCredential
 	PWSTR _szPendingPassword;
 	PWSTR _szPendingPin;
 	VOID SetMode(__in EID_TILE_MODE eMode);
-	VOID CompletePending();
+	// Identity of the enrollment used by the serialization awaiting ReportResult.
+	DWORD _dwAttemptRid;
+	BOOL _fAttemptVersioned;
+	BYTE _rgbAttemptRevision[16];
+	BOOL CaptureEnrollmentAttempt(DWORD dwRid);
+	BOOL MatchesEnrollmentAttempt();
+	BOOL CompletePending();
 	VOID ClearPending();
 	VOID FormatStatus(__in NTSTATUS ntsStatus, __in NTSTATUS ntsSubstatus, __out_opt PWSTR* ppwszOptionalStatusText, __out_opt CREDENTIAL_PROVIDER_STATUS_ICON* pcpsiOptionalStatusIcon);
 
