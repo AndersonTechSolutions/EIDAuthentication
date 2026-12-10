@@ -9,6 +9,13 @@
 
 #define __in
 #define UNICODE
+#define _T(text) L##text
+#define __out
+#undef __try
+#define __try do
+#define __leave break
+#define __finally while (false);
+#define _tcslen std::wcslen
 #define ARRAYSIZE(array) (sizeof(array) / sizeof((array)[0]))
 
 using DWORD = std::uint32_t;
@@ -16,6 +23,11 @@ using LONG = std::int32_t;
 using USHORT = std::uint16_t;
 using BOOL = bool;
 using CHAR = char;
+using TCHAR = wchar_t;
+using BYTE = unsigned char;
+using PWSTR = wchar_t*;
+using LPSTR = char*;
+using HCRYPTKEY = int;
 using WCHAR = wchar_t;
 using PBYTE = unsigned char*;
 using LPCTSTR = const wchar_t*;
@@ -36,7 +48,10 @@ constexpr DWORD SCARD_STATE_UNAWARE = 0;
 constexpr DWORD SCARD_STATE_EMPTY = 16, SCARD_STATE_PRESENT = 32;
 constexpr DWORD PP_SMARTCARD_READER = 43, CP_ACP = 0;
 constexpr DWORD PROV_RSA_FULL = 1, CRYPT_SILENT = 64;
-constexpr int WINEVENT_LEVEL_INFO = 0, WINEVENT_LEVEL_WARNING = 1;
+constexpr int WINEVENT_LEVEL_INFO = 0, WINEVENT_LEVEL_WARNING = 1, WINEVENT_LEVEL_VERBOSE = 2;
+constexpr DWORD CERT_KEY_PROV_INFO_PROP_ID = 2, AT_KEYEXCHANGE = 1, AT_SIGNATURE = 2;
+constexpr DWORD PP_KEYEXCHANGE_PIN = 32, PP_SIGNATURE_PIN = 33, KP_BLOCKLEN = 8;
+constexpr DWORD ERROR_INVALID_PARAMETER = 87, ERROR_OUTOFMEMORY = 14;
 
 constexpr DWORD SCARD_STATE_CHANGED = 2, SCARD_STATE_EXCLUSIVE = 128, SCARD_STATE_MUTE = 512;
 constexpr DWORD SCARD_AUTOALLOCATE = -1;
@@ -68,11 +83,62 @@ struct SimulatedCard {
 
 SimulatedCard card;
 
-BOOL CryptAcquireContext(HCRYPTPROV*, LPCTSTR container, LPCTSTR, DWORD, DWORD) {
+struct CRYPT_KEY_PROV_INFO {
+    LPCTSTR pwszContainerName;
+    LPCTSTR pwszProvName;
+    DWORD dwProvType;
+    DWORD dwKeySpec;
+};
+using PCRYPT_KEY_PROV_INFO = CRYPT_KEY_PROV_INFO*;
+using PCCERT_CONTEXT = const int*;
+bool nativeVendorOnly = false;
+bool pinTest = false;
+bool certificateAcquires = true;
+bool certificateMatches = true;
+DWORD pinCalls = 0;
+constexpr DWORD CRYPT_ACQUIRE_SILENT_FLAG = 64, CRYPT_ACQUIRE_USE_PROV_INFO_FLAG = 2;
+void* EIDAlloc(DWORD size) { return std::malloc(size); }
+void SecureZeroMemory(void* mem, std::size_t size) { std::memset(mem, 0, size); }
+void SetLastError(DWORD error) { card.lastError = error; }
+bool CertGetCertificateContextProperty(PCCERT_CONTEXT, DWORD, void* info, DWORD* size) {
+    *size = sizeof(CRYPT_KEY_PROV_INFO);
+    if (info) *static_cast<PCRYPT_KEY_PROV_INFO>(info) = {L"native", L"provider", PROV_RSA_FULL, AT_KEYEXCHANGE};
+    return true;
+}
+bool CryptAcquireCertificatePrivateKey(PCCERT_CONTEXT, DWORD, void*, HCRYPTPROV* prov, DWORD*, BOOL* freeProv) {
+    *prov = certificateAcquires ? 1 : 0;
+    *freeProv = certificateAcquires;
+    return certificateAcquires;
+}
+bool CryptGetUserKey(HCRYPTPROV, DWORD, HCRYPTKEY* key) { *key = 1; return true; }
+bool CryptGetKeyParam(HCRYPTKEY, DWORD, PBYTE out, DWORD*, DWORD) {
+    *reinterpret_cast<DWORD*>(out) = 32;
+    return true;
+}
+int WideCharToMultiByte(DWORD, DWORD, PWSTR, int, LPSTR out, DWORD, void*, void*) {
+    out[0] = 'x';
+    out[1] = 0;
+    return 2;
+}
+bool CryptSetProvParam(HCRYPTPROV, DWORD, PBYTE, DWORD) { ++pinCalls; return true; }
+bool CryptDecrypt(HCRYPTKEY, void*, BOOL, DWORD, PBYTE, DWORD*) { return true; }
+void CryptDestroyKey(HCRYPTKEY) {}
+class CStoredCredentialManager {
+public:
+    BOOL GetResponseFromCryptedChallenge(PBYTE, DWORD, PCCERT_CONTEXT, PWSTR, PBYTE*, DWORD*);
+};
+
+BOOL CryptAcquireContext(HCRYPTPROV* prov, LPCTSTR container, LPCTSTR, DWORD, DWORD) {
+    if (nativeVendorOnly) {
+        *prov = 1;
+        return container && std::wstring(container) == L"native";
+    }
     if (!container) {
         ++card.fallbackCalls;
-        return card.alternateReaderAvailable;
+        if (pinTest) *prov = 1;
+        return pinTest || card.alternateReaderAvailable;
     }
+    if (pinTest) return false;
     const auto attempt = card.acquireCalls++;
     if (card.acquireCalls == card.replaceOnAcquisition) card.activity += 2;
     card.lastError = card.acquireErrors[attempt < card.acquireErrors.size()
@@ -95,7 +161,7 @@ LONG SCardReleaseContext(SCARDCONTEXT) { return SCARD_S_SUCCESS; }
 DWORD GetLastError() { return card.lastError; }
 void Sleep(DWORD delay) { card.waitedMs += delay; }
 void EIDCardLibraryTrace(int, const wchar_t*, ...) {}
-void EIDFree(void*) {}
+void EIDFree(void* ptr) { if (pinTest) std::free(ptr); }
 void CryptReleaseContext(HCRYPTPROV, DWORD) {}
 BOOL CryptGetProvParam(HCRYPTPROV, DWORD parameter, PBYTE data, DWORD* length, DWORD) {
     if (parameter != PP_SMARTCARD_READER || !card.fallbackReader) return false;
@@ -185,6 +251,32 @@ int main() {
         allPassed = false;
     } else {
         std::puts("PASS replacement is reported without an intervening empty sample");
+    }
+    nativeVendorOnly = true;
+    card.fallbackReader = "ICC";
+    if (!ReopenForTest()) {
+        std::fputs("FAIL vendor container on the observed reader must produce a usable context\n", stderr);
+        allPassed = false;
+    }
+    nativeVendorOnly = false;
+    pinTest = true;
+    CStoredCredentialManager manager;
+    BYTE challenge[1] = {0};
+    wchar_t pin[] = L"fixture";
+    const int certificate = 1;
+    for (bool acquired : {false, true}) {
+        certificateAcquires = acquired;
+        certificateMatches = false;
+        pinCalls = 0;
+        PBYTE response = nullptr;
+        DWORD size = 0;
+        const BOOL result = manager.GetResponseFromCryptedChallenge(challenge, 1, &certificate, pin, &response, &size);
+        EIDFree(response);
+        if (result || pinCalls != 0) {
+            std::fprintf(stderr, "FAIL PIN must remain unused when the %s\n",
+                acquired ? "key differs from the selected certificate" : "selected key cannot be opened");
+            allPassed = false;
+        }
     }
     return allPassed ? 0 : 1;
 }

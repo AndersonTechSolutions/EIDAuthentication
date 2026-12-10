@@ -43,6 +43,22 @@ void ObserveReader(SCARD_READERSTATE& sample, BOOL fInitialScan) {
 """ + notifier[start:end] + "rgscState[dwI].dwCurrentState = rgscState[dwI].dwEventState;\n}\n"
 
 
+def pin_and_container_code():
+    stored = (tests.parent / "EIDCardLibrary/StoredCredentialManagement.cpp").read_text()
+    pin = function_definition(stored, "CStoredCredentialManager::GetResponseFromCryptedChallenge")
+    start = factory.index("std::basic_string<TCHAR> containerName(szWideContainerName);")
+    end = factory.index("\n\t\t\t{\n\t\t\t\tfor (DWORD", start)
+    return pin + r"""
+BOOL ReopenForTest() {
+    HCRYPTPROV hProv = 0;
+    BOOL fTrackInsertion = TRUE;
+    LPCTSTR szWideContainerName = L"native";
+    LPCTSTR szMainContainerName = L"\\\\.\\ICC\\";
+    LPCTSTR szReaderName = L"ICC";
+    LPCTSTR szProviderName = L"provider";
+""" + factory[start:end] + " { return TRUE; }\n    return FALSE;\n}\n"
+
+
 def simulate(source, include, code):
     with tempfile.TemporaryDirectory() as temp:
         (Path(temp) / include).write_text(code)
@@ -63,6 +79,6 @@ if __name__ == "__main__":
         + function_definition(provider, "CEIDProvider::GetCredentialAt"),
     )
     retry_result = simulate(
-        "AutoLogonRetrySimulation.cpp", "autologon-retry.inc", retry_code() + notifier_code(),
+        "AutoLogonRetrySimulation.cpp", "autologon-retry.inc", retry_code() + notifier_code() + pin_and_container_code(),
     )
     raise SystemExit(provider_result or retry_result)
