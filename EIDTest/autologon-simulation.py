@@ -31,6 +31,19 @@ BOOL AcquireForTest() {
 """ + factory[start:end] + "    return bStatus;\n}\n"
 
 
+def notifier_code():
+    notifier = (tests.parent / "EIDCardLibrary/CSmartCardNotifier.cpp").read_text()
+    start = notifier.index("\t\t\t\t// pvUserData holds")
+    end = notifier.index("rgscState[dwI].dwCurrentState = rgscState[dwI].dwEventState;", start)
+    return """
+void ObserveReader(SCARD_READERSTATE& sample, BOOL fInitialScan) {
+    SCARD_READERSTATE* rgscState = &sample;
+    const DWORD dwI = 0;
+    const SCARDCONTEXT _hSCardContext = 1;
+    LONG Status;
+""" + notifier[start:end] + "rgscState[dwI].dwCurrentState = rgscState[dwI].dwEventState;\n}\n"
+
+
 def simulate(source, include, code):
     with tempfile.TemporaryDirectory() as temp:
         (Path(temp) / include).write_text(code)
@@ -47,9 +60,10 @@ if __name__ == "__main__":
     provider_result = simulate(
         "AutoLogonSimulation.cpp", "autologon-provider.inc",
         function_definition(provider, "CEIDProvider::Callback") + "\n"
-        + function_definition(provider, "CEIDProvider::GetCredentialCount"),
+        + function_definition(provider, "CEIDProvider::GetCredentialCount") + "\n"
+        + function_definition(provider, "CEIDProvider::GetCredentialAt"),
     )
     retry_result = simulate(
-        "AutoLogonRetrySimulation.cpp", "autologon-retry.inc", retry_code(),
+        "AutoLogonRetrySimulation.cpp", "autologon-retry.inc", retry_code() + notifier_code(),
     )
     raise SystemExit(provider_result or retry_result)
