@@ -27,6 +27,7 @@ BOOL AcquireForTest() {
     wchar_t szMainContainerName[] = L"ICC";
     LPCTSTR szProviderName = L"provider";
     LPCTSTR szReaderName = L"ICC";
+    USHORT ActivityCount = 9;
 """ + factory[start:end] + "    return bStatus;\n}\n"
 
 

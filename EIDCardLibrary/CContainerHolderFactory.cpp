@@ -134,7 +134,7 @@ BOOL CContainerHolderFactory<T>::ConnectNotificationGeneric(__in LPCTSTR szReade
 		}
 		EIDCardLibraryTrace(WINEVENT_LEVEL_INFO,L"CryptAcquireContext 0x%08x card busy - retry %d",dwError,dwTry);
 		Sleep(200);
-		if (!SchIsCardInReader(szReaderName))
+		if (!SchIsCardInReader(szReaderName, ActivityCount))
 		{
 			fCardRemoved = TRUE;
 			break;
@@ -146,7 +146,7 @@ BOOL CContainerHolderFactory<T>::ConnectNotificationGeneric(__in LPCTSTR szReade
 		if (fCardRemoved)
 		{
 			// the default container of the fallback would be the card of another reader
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Card removed from reader %s",szReaderName);
+			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Original card no longer present on reader %s",szReaderName);
 			EIDFree(szMainContainerName);
 			return FALSE;
 		}
@@ -495,4 +495,4 @@ T* CContainerHolderFactory<T>::GetContainerHolderAt(DWORD dwIndex)
 	std::list<T*>::iterator it = _CredentialList.begin();
 	std::advance(it, dwIndex);
 	return *it;
-}
+}

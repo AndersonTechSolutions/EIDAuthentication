@@ -55,7 +55,7 @@ BOOL SchGetProviderNameFromCardName(__in LPCTSTR szCardName, __out LPTSTR szProv
 	return TRUE;
 }
 
-BOOL SchIsCardInReader(__in LPCTSTR szReaderName)
+BOOL SchIsCardInReader(__in LPCTSTR szReaderName, __in USHORT ActivityCount)
 {
 	SCARDCONTEXT hSCardContext;
 	LONG lCardStatus;
@@ -75,7 +75,8 @@ BOOL SchIsCardInReader(__in LPCTSTR szReaderName)
 		EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"SCardGetStatusChange 0x%08x",lCardStatus);
 		return FALSE;
 	}
-	return (ReaderState.dwEventState & SCARD_STATE_PRESENT) != 0;
+	return (ReaderState.dwEventState & SCARD_STATE_PRESENT) != 0
+		&& (ActivityCount == 0 || (ReaderState.dwEventState >> 16) == ActivityCount);
 }
 
 // the string must be freed using RpcStringFree

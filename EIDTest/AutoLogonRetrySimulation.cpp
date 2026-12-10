@@ -40,6 +40,7 @@ struct SimulatedCard {
     DWORD waitedMs = 0;
     DWORD removeAtMs = 3001;
     USHORT activity = 9;
+    DWORD replaceAtMs = 3001;
     bool checkedWrongReader = false;
 };
 
@@ -62,7 +63,8 @@ LONG SCardEstablishContext(DWORD, void*, void*, SCARDCONTEXT* context) {
 }
 LONG SCardGetStatusChange(SCARDCONTEXT, DWORD, SCARD_READERSTATE* state, DWORD) {
     card.checkedWrongReader |= std::wstring(state->szReader) != L"ICC";
-    state->dwEventState = (static_cast<DWORD>(card.activity) << 16) |
+    const DWORD activity = card.activity + (card.waitedMs >= card.replaceAtMs ? 2 : 0);
+    state->dwEventState = (activity << 16) |
         (card.waitedMs < card.removeAtMs ? SCARD_STATE_PRESENT : SCARD_STATE_EMPTY);
     return SCARD_S_SUCCESS;
 }
@@ -98,6 +100,10 @@ int main() {
     removed.removeAtMs = 100;
     ExpectRetry("removal during backoff skips retry and default fallback",
         removed, false, 1, 200, 0);
+    SimulatedCard replaced{{SCARD_E_NO_SMARTCARD, ERROR_SUCCESS}};
+    replaced.replaceAtMs = 100;
+    ExpectRetry("replacement during backoff is not retried as the original insertion",
+        replaced, false, 1, 200, 0);
     ExpectRetry("unrelated CSP error uses the existing fallback immediately",
         {{NTE_BAD_KEYSET}}, false, 1, 0, 1);
 }
