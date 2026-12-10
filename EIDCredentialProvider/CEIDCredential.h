@@ -132,8 +132,10 @@ class CEIDCredential : public ICredentialProviderCredential
     virtual ~CEIDCredential();
 	CContainer* GetContainer();
 	BOOL HasAutoLogonPin();
+	void AuthorizeAutoLogon();
   private:
     LONG                                  _cRef;
+	LONG _lAutoLogonAuthorized = 0;
 
     CREDENTIAL_PROVIDER_USAGE_SCENARIO    _cpus; // The usage scenario for which we were enumerated.
 	DWORD								  _dwFlags;

@@ -19,6 +19,8 @@
 #define WIN32_NO_STATUS
 #include <windows.h>
 #include <tchar.h>
+#include <string>
+#include <vector>
 #define SECURITY_WIN32
 #include <sspi.h>
 
@@ -876,10 +878,10 @@ BOOL CStoredCredentialManager::GetPassword(__in DWORD dwRid, __in PCCERT_CONTEXT
 		EIDCardLibraryTrace(WINEVENT_LEVEL_VERBOSE,L"GetResponseFromChallenge");
 		EIDImpersonate();
 		fStatus = GetResponseFromChallenge(pChallenge, dwChallengeSize, type, pContext, szPin, &pResponse, &dwResponseSize, pCard);
+		dwError = fStatus ? ERROR_SUCCESS : GetLastError();
 		EIDRevertToSelf();
 		if (!fStatus)
 		{
-			dwError = GetLastError();
 			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"GetResponseFromChallenge 0x%08x",dwError);
 			__leave;
 		}
@@ -1048,9 +1050,126 @@ static BOOL VerifyCardLocation(HCRYPTPROV hProv, const EIDCardLocation* pCard)
 	return TRUE;
 }
 
+static HCRYPTPROV RecoverReaderKey(PCCERT_CONTEXT certificate, const CRYPT_KEY_PROV_INFO& info,
+                                        const EIDCardLocation& card)
+{
+    if (!card.TrackActivity || !card.ReaderName || !card.ReaderName[0]
+        || !SchIsCardInReader(card.ReaderName, card.ActivityCount, TRUE))
+    {
+        return 0;
+    }
+
+    const std::wstring prefix = std::wstring(L"\\\\.\\") + card.ReaderName + L"\\";
+    HCRYPTPROV reader = 0;
+    if (!CryptAcquireContext(&reader, prefix.c_str(), info.pwszProvName, info.dwProvType, CRYPT_SILENT))
+    {
+        return 0;
+    }
+    if (!VerifyCardLocation(reader, &card))
+    {
+        CryptReleaseContext(reader, 0);
+        return 0;
+    }
+    if (CertificateKeyMatches(reader, info.dwKeySpec, certificate))
+    {
+        return reader;
+    }
+
+    HCRYPTPROV match = 0;
+    for (DWORD flags = CRYPT_FIRST; ; flags = CRYPT_NEXT)
+    {
+        CHAR name[1024] = {};
+        DWORD size = ARRAYSIZE(name);
+        if (!CryptGetProvParam(reader, PP_ENUMCONTAINERS, (PBYTE)name, &size, flags))
+        {
+            break;
+        }
+        WCHAR wideName[ARRAYSIZE(name)];
+        if (size == 0 || size > ARRAYSIZE(name) || name[size - 1] != '\0'
+            || !MultiByteToWideChar(CP_ACP, 0, name, -1, wideName, ARRAYSIZE(wideName)) || !wideName[0])
+        {
+            continue;
+        }
+
+        std::wstring container(wideName);
+        if (container.compare(0, 4, L"\\\\.\\") != 0)
+        {
+            container.insert(0, prefix);
+        }
+        HCRYPTPROV candidate = 0;
+        if (container.compare(0, prefix.size(), prefix) == 0
+            && CryptAcquireContext(&candidate, container.c_str(), info.pwszProvName, info.dwProvType, CRYPT_SILENT))
+        {
+            if (VerifyCardLocation(candidate, &card) && CertificateKeyMatches(candidate, info.dwKeySpec, certificate))
+            {
+                match = candidate;
+                break;
+            }
+            CryptReleaseContext(candidate, 0);
+        }
+    }
+    CryptReleaseContext(reader, 0);
+    return match;
+}
+
+static BOOL AcquireCertificatePinKey(PCCERT_CONTEXT certificate, const EIDCardLocation* card,
+                                     HCRYPTPROV* context, DWORD* keySpec, BOOL* callerFree)
+{
+    if (CryptAcquireCertificatePrivateKey(certificate, CRYPT_ACQUIRE_SILENT_FLAG | CRYPT_ACQUIRE_USE_PROV_INFO_FLAG,
+                                         NULL, context, keySpec, callerFree))
+    {
+        if (VerifyCardLocation(*context, card) && CertificateKeyMatches(*context, *keySpec, certificate))
+        {
+            return TRUE;
+        }
+        if (*callerFree)
+        {
+            CryptReleaseContext(*context, 0);
+        }
+    }
+    *context = 0;
+    *callerFree = FALSE;
+
+    DWORD size = 0;
+    if (!CertGetCertificateContextProperty(certificate, CERT_KEY_PROV_INFO_PROP_ID, NULL, &size))
+    {
+        return FALSE;
+    }
+    std::vector<BYTE> buffer(size);
+    auto* info = reinterpret_cast<PCRYPT_KEY_PROV_INFO>(buffer.data());
+    if (!CertGetCertificateContextProperty(certificate, CERT_KEY_PROV_INFO_PROP_ID, info, &size))
+    {
+        return FALSE;
+    }
+
+    *keySpec = info->dwKeySpec;
+    HCRYPTPROV candidate = 0;
+    if (info->pwszContainerName && info->pwszContainerName[0]
+        && CryptAcquireContext(&candidate, info->pwszContainerName, info->pwszProvName, info->dwProvType, CRYPT_SILENT))
+    {
+        if (VerifyCardLocation(candidate, card) && CertificateKeyMatches(candidate, *keySpec, certificate))
+        {
+            *context = candidate;
+            *callerFree = TRUE;
+            return TRUE;
+        }
+        CryptReleaseContext(candidate, 0);
+    }
+    if (card)
+    {
+        *context = RecoverReaderKey(certificate, *info, *card);
+        if (*context)
+        {
+            *callerFree = TRUE;
+            return TRUE;
+        }
+    }
+    SetLastError(NTE_BAD_KEYSET);
+    return FALSE;
+}
+
 // Prove the PIN on the card before anything else uses it (first sign-in with a card): open the private
-// key of THIS certificate (its own container, never a default one), check that the key is the
-// certificate's key, then present the PIN and sign a fixed message once. *pfPinPresented tells whether
+// key that matches this certificate on the expected reader, then present the PIN and sign a fixed message once. *pfPinPresented tells whether
 // the PIN was submitted to the provider (set just before the submission; it does not prove the card
 // received it): when FALSE nothing was proven and no PIN try was spent. Setting the PIN alone proves nothing for some PIV
 // stacks (see MISTAKES.md), the signature does. Any failure before the PIN is presented spends no PIN
@@ -1068,7 +1187,6 @@ BOOL CStoredCredentialManager::CheckCardPin(__in PCCERT_CONTEXT pCertContext, __
 	DWORD dwSize = 0;
 	DWORD dwError = 0;
 	BYTE rgbSignature[1024];
-	PCRYPT_KEY_PROV_INFO pProvInfo = NULL;
 	static const BYTE rgbMessage[] = "EID first sign-in PIN check v1";
 	EIDCardLibraryTrace(WINEVENT_LEVEL_VERBOSE,L"Enter");
 	if (pfPinPresented) *pfPinPresented = FALSE;
@@ -1079,44 +1197,12 @@ BOOL CStoredCredentialManager::CheckCardPin(__in PCCERT_CONTEXT pCertContext, __
 			dwError = ERROR_INVALID_PARAMETER;
 			__leave;
 		}
-		if (!CertGetCertificateContextProperty(pCertContext, CERT_KEY_PROV_INFO_PROP_ID, NULL, &dwSize))
-		{
-			dwError = GetLastError();
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by CertGetCertificateContextProperty", dwError);
-			__leave;
-		}
-		pProvInfo = (PCRYPT_KEY_PROV_INFO) EIDAlloc(dwSize);
-		if (!pProvInfo)
-		{
-			dwError = ERROR_OUTOFMEMORY;
-			__leave;
-		}
-		if (!CertGetCertificateContextProperty(pCertContext, CERT_KEY_PROV_INFO_PROP_ID, pProvInfo, &dwSize))
-		{
-			dwError = GetLastError();
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by CertGetCertificateContextProperty", dwError);
-			__leave;
-		}
-		dwKeySpec = pProvInfo->dwKeySpec;
-		if (!CryptAcquireCertificatePrivateKey(pCertContext,CRYPT_ACQUIRE_SILENT_FLAG | CRYPT_ACQUIRE_USE_PROV_INFO_FLAG,NULL,&hProv,&dwKeySpec,&fCallerFreeProv))
-		{
-			// PIV fallback bound to the certificate's own container (never the default container: it
-			// could be another card's key); the key match below is checked either way
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by CryptAcquireCertificatePrivateKey, container fallback", GetLastError());
-			if (!pProvInfo->pwszContainerName || !pProvInfo->pwszContainerName[0]
-				|| !CryptAcquireContext(&hProv, pProvInfo->pwszContainerName, pProvInfo->pwszProvName, pProvInfo->dwProvType, CRYPT_SILENT))
-			{
-				dwError = GetLastError();
-				EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by CryptAcquireContext", dwError);
-				__leave;
-			}
-			fCallerFreeProv = TRUE;
-		}
-		if (!CertificateKeyMatches(hProv, dwKeySpec, pCertContext))
+		if (!AcquireCertificatePinKey(pCertContext, pCard, &hProv, &dwKeySpec, &fCallerFreeProv))
 		{
 			dwError = GetLastError();
 			__leave;
 		}
+
 		dwPinLen = (DWORD) (wcslen(Pin) + sizeof(CHAR));
 		pbPin = (LPSTR) EIDAlloc(dwPinLen);
 		if (!pbPin)
@@ -1170,8 +1256,6 @@ BOOL CStoredCredentialManager::CheckCardPin(__in PCCERT_CONTEXT pCertContext, __
 			CryptDestroyHash(hHash);
 		if (fCallerFreeProv && hProv)
 			CryptReleaseContext(hProv,0);
-		if (pProvInfo)
-			EIDFree(pProvInfo);
 	}
 	SetLastError(dwError);
 	return fReturn;
@@ -1204,7 +1288,6 @@ BOOL CStoredCredentialManager::GetResponseFromCryptedChallenge(__in PBYTE pChall
 	DWORD dwSize;
 	DWORD dwBlockLen = 20000;
 	DWORD dwError = 0;
-	PCRYPT_KEY_PROV_INFO pProvInfo = NULL;
 	EIDCardLibraryTrace(WINEVENT_LEVEL_VERBOSE,L"Enter");
 	__try
 	{
@@ -1215,45 +1298,7 @@ BOOL CStoredCredentialManager::GetResponseFromCryptedChallenge(__in PBYTE pChall
 			__leave;
 		}
 		*pSymetricKey = NULL;
-		// acquire context on private key
-		dwSize = 0;
-		if (!CertGetCertificateContextProperty(pCertContext, CERT_KEY_PROV_INFO_PROP_ID, NULL, &dwSize))
-		{
-			dwError = GetLastError();
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by CertGetCertificateContextProperty", GetLastError());
-			__leave;
-		}
-		pProvInfo = (PCRYPT_KEY_PROV_INFO) EIDAlloc(dwSize);
-		if (!pProvInfo)
-		{
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"pProvInfo null");
-			dwError = ERROR_OUTOFMEMORY;
-			__leave;
-		}
-		if (!CertGetCertificateContextProperty(pCertContext, CERT_KEY_PROV_INFO_PROP_ID, pProvInfo, &dwSize))
-		{
-			dwError = GetLastError();
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by CertGetCertificateContextProperty", GetLastError());
-			__leave;
-		}
-		dwKeySpec = pProvInfo->dwKeySpec;
-		if (!CryptAcquireCertificatePrivateKey(pCertContext,CRYPT_ACQUIRE_SILENT_FLAG | CRYPT_ACQUIRE_USE_PROV_INFO_FLAG,NULL,&hProv,&dwKeySpec,&fCallerFreeProv))
-		{
-			dwError = GetLastError();
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by CryptAcquireCertificatePrivateKey", GetLastError());
-			EIDCardLibraryTrace(WINEVENT_LEVEL_VERBOSE,L"PIV fallback");
-			EIDCardLibraryTrace(WINEVENT_LEVEL_VERBOSE, L"Keyspec %S container %s provider %s", (pProvInfo->dwKeySpec == AT_SIGNATURE ?"AT_SIGNATURE":"AT_KEYEXCHANGE"),
-					pProvInfo->pwszContainerName, pProvInfo->pwszProvName);
-			if (!pProvInfo->pwszContainerName || !pProvInfo->pwszContainerName[0]
-				|| !CryptAcquireContext(&hProv, pProvInfo->pwszContainerName, pProvInfo->pwszProvName, pProvInfo->dwProvType, CRYPT_SILENT))
-			{
-				dwError = GetLastError();
-				EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by CryptAcquireContext", GetLastError());
-				__leave;
-			}
-			fCallerFreeProv = TRUE;
-		}
-		if (!CertificateKeyMatches(hProv, dwKeySpec, pCertContext))
+		if (!AcquireCertificatePinKey(pCertContext, pCard, &hProv, &dwKeySpec, &fCallerFreeProv))
 		{
 			dwError = GetLastError();
 			__leave;
@@ -1337,8 +1382,6 @@ BOOL CStoredCredentialManager::GetResponseFromCryptedChallenge(__in PBYTE pChall
 			CryptDestroyKey(hKey);
 		if (fCallerFreeProv && hProv) 
 			CryptReleaseContext(hProv,0);
-		if (pProvInfo) 
-			EIDFree(pProvInfo);
 	}
 	SetLastError(dwError);
 	return fReturn;
@@ -1353,49 +1396,19 @@ BOOL CStoredCredentialManager::GetResponseFromSignatureChallenge(__in PBYTE pbCh
 	HCRYPTPROV hProv = NULL;
 	DWORD dwKeySpec;
 	BOOL fCallerFreeProv = FALSE;
-	HCRYPTKEY hCertKey = NULL;
 	HCRYPTHASH hHash = NULL;
 	DWORD dwPinLen = 0;
 	DWORD dwError = 0;
 	LPCTSTR sDescription = TEXT("");
-	PCRYPT_KEY_PROV_INFO pKeyProvInfo = NULL;
 	__try
 	{
-		DWORD dwSize = 0;
-		if (!CertGetCertificateContextProperty(pCertContext, CERT_KEY_PROV_INFO_PROP_ID, NULL, &dwSize))
-		{
-			dwError = GetLastError();
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%x returned by CertGetCertificateContextProperty", GetLastError());
-			__leave;
-		}
-		pKeyProvInfo = (PCRYPT_KEY_PROV_INFO) EIDAlloc(dwSize);
-		if (!pKeyProvInfo)
-		{
-			dwError = GetLastError();
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%x returned by malloc", GetLastError());
-			__leave;
-		}
-		if (!CertGetCertificateContextProperty(pCertContext, CERT_KEY_PROV_INFO_PROP_ID, (PBYTE) pKeyProvInfo, &dwSize))
-		{
-			dwError = GetLastError();
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%x returned by CertGetCertificateContextProperty", GetLastError());
-			__leave;
-		}
 		*pdwResponseSize = 0;
-		dwKeySpec = pKeyProvInfo->dwKeySpec;
-		if (!CryptAcquireCertificatePrivateKey(pCertContext,CRYPT_ACQUIRE_SILENT_FLAG | CRYPT_ACQUIRE_USE_PROV_INFO_FLAG,NULL,&hProv,&dwKeySpec,&fCallerFreeProv))
-		{
-			dwError = GetLastError();
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%x returned by CryptAcquireCertificatePrivateKey", GetLastError());
-			EIDCardLibraryTrace(WINEVENT_LEVEL_VERBOSE, L"Keyspec %S container %s provider %s", (pKeyProvInfo->dwKeySpec == AT_SIGNATURE ?"AT_SIGNATURE":"AT_KEYEXCHANGE"),
-					pKeyProvInfo->pwszContainerName, pKeyProvInfo->pwszProvName);
-			__leave;
-		}
-		if (!CertificateKeyMatches(hProv, dwKeySpec, pCertContext))
+		if (!AcquireCertificatePinKey(pCertContext, pCard, &hProv, &dwKeySpec, &fCallerFreeProv))
 		{
 			dwError = GetLastError();
 			__leave;
 		}
+
 		dwPinLen = (DWORD) wcslen(szPin) + 1;
 		pbPin = (LPSTR) EIDAlloc(dwPinLen);
 		if (!pbPin)
@@ -1461,10 +1474,6 @@ BOOL CStoredCredentialManager::GetResponseFromSignatureChallenge(__in PBYTE pbCh
 			SecureZeroMemory(pbPin , dwPinLen);
 			EIDFree(pbPin);
 		}
-		if (pKeyProvInfo)
-			EIDFree(pKeyProvInfo);
-		if (hCertKey)
-			CryptDestroyKey(hCertKey);
 		if (hHash)
 			CryptDestroyHash(hHash);
 		if (fCallerFreeProv && hProv) 

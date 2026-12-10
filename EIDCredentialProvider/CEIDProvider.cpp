@@ -480,6 +480,7 @@ HRESULT CEIDProvider::GetCredentialCount(
 					{
 						pCredential->AddRef();
 						_pAutoLogonCredential = pCredential;
+						pCredential->AuthorizeAutoLogon();
 					}
 					EIDCardLibraryTrace(WINEVENT_LEVEL_INFO,L"Auto logon %s", fAutoLogon ? L"submitted" : L"skipped: no PIN stored");
 				}

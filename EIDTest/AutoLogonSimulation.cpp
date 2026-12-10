@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 using DWORD = unsigned long;
+using LONG = long;
+LONG InterlockedExchange(LONG* target, LONG value) { const LONG old = *target; *target = value; return old; }
 using BOOL = bool;
 using HRESULT = long;
 using LPCTSTR = const wchar_t*;
@@ -57,6 +59,8 @@ struct CEIDCredential : ICredentialProviderCredential {
     CContainer container;
     bool hasPin;
     CEIDCredential(LPCTSTR reader, bool pin) : container{reader}, hasPin(pin) {}
+    LONG _lAutoLogonAuthorized = 0;
+    void AuthorizeAutoLogon();
     void AddRef() {}
     void Release() {}
     HRESULT QueryInterface(int, void** out) {
@@ -102,6 +106,16 @@ struct CEIDProvider {
     std::set<std::wstring> _AutoLogonPendingReaders;
 };
 
+constexpr int EidTileLogon = 0, EidTileEnroll = 1;
+using PWSTR = wchar_t*;
+unsigned pinReads = 0;
+bool EIDGetAutoLogonPin(DWORD, PWSTR* result) {
+    static wchar_t fixture[] = L"fixture";
+    ++pinReads;
+    *result = fixture;
+    return true;
+}
+
 #include "autologon-provider.inc"
 
 void ExpectEnumeration(CEIDProvider& provider, DWORD expectedCount, BOOL expectedSubmit,
@@ -125,6 +139,28 @@ int main() {
     CEIDProvider exchange;
     exchange.Callback(EIDCPRSConnecting, L"ICC", L"card", 1);
     ExpectEnumeration(exchange, 1, true, L"submitted", "original tile is approved");
+    auto& approved = *exchange._CredentialList.GetContainerHolderAt(0);
+    CEIDProvider startupPin;
+    startupPin.Callback(EIDCPRSConnectingAtStartup, L"PICC", L"card", 1);
+    ExpectEnumeration(startupPin, 1, false, L"not armed", "startup tile is not authorized");
+    auto& startupTile = *startupPin._CredentialList.GetContainerHolderAt(0);
+    if (UseStoredPinForTest(startupTile, nullptr) ||
+        !UseStoredPinForTest(approved, nullptr) || UseStoredPinForTest(approved, nullptr) ||
+        pinReads != 1) {
+        std::fputs("FAIL saved PIN must be read once for the authorized tile only\n", stderr);
+        return 1;
+    }
+    std::puts("PASS saved PIN is read once for the authorized tile only");
+    CEIDProvider typedPin;
+    typedPin.Callback(EIDCPRSConnecting, L"ICC", L"card", 1);
+    ExpectEnumeration(typedPin, 1, true, L"submitted", "manual PIN fixture has an outstanding grant");
+    auto& typedTile = *typedPin._CredentialList.GetContainerHolderAt(0);
+    wchar_t manualPin[] = L"typed";
+    if (UseStoredPinForTest(typedTile, manualPin) || UseStoredPinForTest(typedTile, nullptr) || pinReads != 1) {
+        std::fputs("FAIL typed PIN submission must consume the saved-PIN grant without using it\n", stderr);
+        return 1;
+    }
+    std::puts("PASS typed PIN submission consumes the grant without reading the saved PIN");
     ICredentialProviderCredential* tile = nullptr;
     if (!SUCCEEDED(exchange.GetCredentialAt(0, &tile)) ||
         tile != exchange._CredentialList.GetContainerHolderAt(0)) {
