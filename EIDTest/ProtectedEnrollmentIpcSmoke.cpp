@@ -55,10 +55,10 @@ namespace
         HANDLE client;
     };
 
-    Pipe CreatePipePair(const std::wstring& name, SECURITY_ATTRIBUTES& security, DWORD clientAccess)
+    Pipe CreatePipePair(const std::wstring& name, SECURITY_ATTRIBUTES& security, DWORD clientAccess, bool rejectRemote)
     {
         const HANDLE server = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | (rejectRemote ? PIPE_REJECT_REMOTE_CLIENTS : 0),
             1, 4096, 4096, 0, &security);
         Require(server != INVALID_HANDLE_VALUE, "CreateNamedPipe failed");
         const HANDLE client = CreateFileW(name.c_str(), clientAccess, 0, nullptr, OPEN_EXISTING,
@@ -170,7 +170,7 @@ namespace
     }
 
     void RunExchange(LPCWSTR dll, const char* label, const std::vector<BYTE>& frame, DWORD expectedStatus,
-        bool protectedAcl)
+        bool protectedAcl, bool rejectRemote = true)
     {
         std::fprintf(logFile, "Testing %s\n", label);
         std::fflush(logFile);
@@ -183,14 +183,15 @@ namespace
         SECURITY_ATTRIBUTES security{sizeof(security), descriptor, TRUE};
         const std::wstring prefix = L"\\\\.\\pipe\\EidProtectedIpcSmoke-" +
             std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
-        Pipe request = CreatePipePair(prefix + L"-request", security, GENERIC_WRITE);
-        Pipe response = CreatePipePair(prefix + L"-reply", security, GENERIC_READ);
+        Pipe request = CreatePipePair(prefix + L"-request", security, GENERIC_WRITE, rejectRemote);
+        Pipe response = CreatePipePair(prefix + L"-reply", security, GENERIC_READ, rejectRemote);
         LocalFree(descriptor);
         HANDLE child = Launch(dll, request.server, response.server);
         CloseHandle(request.server);
         CloseHandle(response.server);
 
-        if (protectedAcl)
+        const bool expectsReply = protectedAcl && rejectRemote;
+        if (expectsReply)
         {
             CheckReply(response.client, 0, ERROR_SUCCESS);
             const DWORD size = static_cast<DWORD>(frame.size());
@@ -204,7 +205,7 @@ namespace
         }
 
         Require(WaitForSingleObject(child, TimeoutMs) == WAIT_OBJECT_0, "rundll32 did not exit");
-        if (!protectedAcl)
+        if (!expectsReply)
             CloseHandle(request.client);
         DWORD pending = 0;
         Require(!PeekNamedPipe(response.client, nullptr, 0, nullptr, &pending, nullptr)
@@ -231,6 +232,7 @@ int wmain(int argc, wchar_t** argv)
     trailing.push_back(0);
     RunExchange(argv[1], "valid frame followed by a trailing byte", trailing, ERROR_INVALID_DATA, true);
     RunExchange(argv[1], "pipe ACL allows another principal", inspect, 0, false);
+    RunExchange(argv[1], "pipe lacks remote-client refusal policy", inspect, 0, true, false);
 
     std::fprintf(logFile, "Protected enrollment Windows IPC smoke passed\n");
     std::fclose(logFile);

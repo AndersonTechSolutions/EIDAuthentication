@@ -105,7 +105,9 @@ namespace
             return Refuse("handle inheritance", handleFlags);
         if (!GetNamedPipeInfo(pipe, &pipeFlags, nullptr, nullptr, &instances))
             return Refuse("pipe information");
-        if (pipeFlags != PIPE_SERVER_END || instances != 1)
+        constexpr DWORD required = PIPE_SERVER_END | PIPE_REJECT_REMOTE_CLIENTS;
+        constexpr DWORD checked = required | PIPE_TYPE_MESSAGE;
+        if ((pipeFlags & checked) != required || instances != 1)
             return Refuse("server pipe configuration", pipeFlags);
         if (!GetNamedPipeHandleStateW(pipe, &pipeMode, nullptr, nullptr, nullptr, nullptr, 0))
             return Refuse("pipe state");

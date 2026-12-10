@@ -26,7 +26,8 @@ inheritance to the child's standard handles and launch `rundll32.exe` with
 `EXTENDED_STARTUPINFO_PRESENT` and `bInheritHandles=TRUE`. The broker closes
 its copies of the server handles after launch. The DLL checks that each inherited
 handle is a blocking byte-mode pipe server handle with exactly one possible
-instance, owned by LocalSystem with access limited to LocalSystem. It also
+instance, rejects remote clients at the pipe level, and is owned by LocalSystem
+with access limited to LocalSystem. It also
 requires both clients to be local and connected from the same separate
 LocalSystem process. The DLL clears inheritance on the two accepted handles
 before processing the request.
