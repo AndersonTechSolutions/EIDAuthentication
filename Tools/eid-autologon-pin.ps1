@@ -10,7 +10,7 @@
   -RemoveCard -User  unenroll the card of an account and forget its PIN (offboarding, lost card)
   -ExportCard -User -Path -NoPin  copy an account's encrypted card credential without its saved PIN
   -ImportCard -Path [-User]  enroll that card on this computer from the file (default : the account in the file)
-                 The file must be certificate-only. The employee types their PIN at the target lock screen.
+                 The file must be certificate-only. The employee types their PIN at the target lock screen if prompted.
   -NewTransferKey  on the target computer : make its card transfer key and print the public part (EIDTKEY1:...)
   -ExportCard -User -NoPin -ToKey <EIDTKEY1:...> [-Path]  seal a certificate-only copy for that key.
                  This option supports existing compatible file consumers.
@@ -286,7 +286,7 @@ switch ($PSCmdlet.ParameterSetName) {
                 throw "Import refused: $result ($text). Check that the badge CA is trusted here and the card isn't enrolled for another account."
             }
             $account = $result.Substring(3).Trim()
-            Write-Host "Imported the card for $account. Use the card and type its PIN at the lock screen (see -Events)."
+            Write-Host "Imported the card for $account. Use the card at the lock screen and type its PIN if prompted (see -Events)."
             Write-Output "IMPORTED account=$account cert=$thumbprint"
         } finally {
             Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue

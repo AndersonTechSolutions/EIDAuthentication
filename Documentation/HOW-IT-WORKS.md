@@ -80,7 +80,7 @@ the Disallowed store is the control. Blocking must be done on each PC that could
   import supplies its current revision.
 - UAC prompts do not get a card tile. Users type their password there.
 - Manual card copies use `eid-autologon-pin.ps1 -ExportCard -NoPin` and `-ImportCard`. The
-  employee types the PIN once on the destination. The native protected import interface accepts a PIN
+  employee types the PIN once on a destination without a saved or legacy fallback PIN. The native protected import interface accepts a PIN
   over a local SYSTEM pipe and commits the credential and PIN in one LSA record.
 - Every sign-in, enrollment and PIN change is written to the Windows **Application** log, source
   `EIDAuthentication`. See the event table in the README.

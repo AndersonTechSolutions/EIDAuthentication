@@ -8,7 +8,6 @@
 #include <sddl.h>
 #include <tchar.h>
 #include <wincrypt.h>
-#include <winternl.h>
 
 #include "EIDCardLibrary.h"
 #include "AutoLogon.h"
