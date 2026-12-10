@@ -45,10 +45,30 @@ void ObserveReader(SCARD_READERSTATE& sample, BOOL fInitialScan) {
 
 def pin_and_container_code():
     stored = (tests.parent / "EIDCardLibrary/StoredCredentialManagement.cpp").read_text()
-    pin = function_definition(stored, "CStoredCredentialManager::GetResponseFromCryptedChallenge")
+    pin = "\n".join(function_definition(stored, name) for name in (
+        "CertificateKeyMatches", "VerifyCardLocation", "CStoredCredentialManager::GetResponseFromCryptedChallenge",
+    ))
     start = factory.index("std::basic_string<TCHAR> containerName(szWideContainerName);")
     end = factory.index("\n\t\t\t{\n\t\t\t\tfor (DWORD", start)
-    return pin + r"""
+    validation = (tests.parent / "EIDCardLibrary/CertificateValidation.cpp").read_text()
+    lookup_start = validation.index("\t\tfResult = CryptAcquireContext(")
+    lookup_end = validation.index("\t\tif (!CryptGetUserKey(", lookup_start)
+    legacy = """
+BOOL LegacyLookupForTest() {
+    HCRYPTPROV hProv = 0;
+    DWORD dwError = 0;
+    BOOL fResult = FALSE;
+    LPCTSTR szContainerName = L"native";
+    LPCTSTR szProviderName = L"provider";
+    LPCTSTR szReaderName = L"ICC";
+    do {
+""" + validation[lookup_start:lookup_end] + """
+        return TRUE;
+    } while (false);
+    return FALSE;
+}
+"""
+    return pin + legacy + r"""
 BOOL ReopenForTest() {
     HCRYPTPROV hProv = 0;
     BOOL fTrackInsertion = TRUE;

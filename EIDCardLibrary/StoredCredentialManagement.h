@@ -36,6 +36,8 @@ typedef struct _EID_PRIVATE_DATA
 	BYTE Data[sizeof(DWORD)];
 } EID_PRIVATE_DATA, *PEID_PRIVATE_DATA;
 
+struct EIDCardLocation;
+
  class CStoredCredentialManager
  {
     // constructeurs/destructeur de OnlyOne accessibles au Singleton
@@ -55,15 +57,15 @@ public:
 	BOOL UpdateCredential(__in PLUID pLuid, __in PUNICODE_STRING Password);
 	BOOL UpdateCredential(__in DWORD dwRid, __in PWSTR szPassword, __in_opt USHORT usPasswordLen);
 	BOOL GetChallenge(__in DWORD dwRid, __out PBYTE* ppChallenge, __out PDWORD pdwChallengeSize, __out PDWORD pdwType);
-	BOOL GetResponseFromChallenge(__in PBYTE ppChallenge, __in DWORD dwChallengeSize, __in DWORD dwChallengeType, __in PCCERT_CONTEXT pContext, __in PWSTR szPin, __out PBYTE *ppResponse, __out PDWORD pdwResponseSize);
+	BOOL GetResponseFromChallenge(__in PBYTE ppChallenge, __in DWORD dwChallengeSize, __in DWORD dwChallengeType, __in PCCERT_CONTEXT pContext, __in PWSTR szPin, __out PBYTE *ppResponse, __out PDWORD pdwResponseSize, __in_opt const EIDCardLocation* pCard = nullptr);
 	BOOL GetPasswordFromChallengeResponse(__in DWORD dwRid, __in PBYTE ppChallenge, __in DWORD dwChallengeSize,  __in DWORD dwChallengeType, __in PBYTE pResponse, __in DWORD dwResponseSize, __out PWSTR *pszPassword);
-	BOOL GetPassword(__in DWORD dwRid, __in PCCERT_CONTEXT pContext, __in PWSTR szPin, __out PWSTR *pszPassword);
-	BOOL CheckCardPin(__in PCCERT_CONTEXT pContext, __in PWSTR szPin, __out PBOOL pfPinPresented);
+	BOOL GetPassword(__in DWORD dwRid, __in PCCERT_CONTEXT pContext, __in PWSTR szPin, __out PWSTR *pszPassword, __in_opt const EIDCardLocation* pCard = nullptr);
+	BOOL CheckCardPin(__in PCCERT_CONTEXT pContext, __in PWSTR szPin, __out PBOOL pfPinPresented, __in_opt const EIDCardLocation* pCard = nullptr);
 	BOOL RemoveStoredCredential(__in DWORD dwRid);
 	BOOL RemoveAllStoredCredential();
 	BOOL HasStoredCredential(__in DWORD dwRid);
 	BOOL HasStoredCredential(__in PCCERT_CONTEXT pContext);
-	BOOL GetResponseFromSignatureChallenge(__in PBYTE ppChallenge, __in DWORD dwChallengeSize, __in PCCERT_CONTEXT pContext, __in PWSTR szPin, __out PBYTE *ppResponse, __out PDWORD pdwResponseSize);
+	BOOL GetResponseFromSignatureChallenge(__in PBYTE ppChallenge, __in DWORD dwChallengeSize, __in PCCERT_CONTEXT pContext, __in PWSTR szPin, __out PBYTE *ppResponse, __out PDWORD pdwResponseSize, __in_opt const EIDCardLocation* pCard = nullptr);
 	BOOL GetSignatureChallenge(__out PBYTE* ppChallenge, __out PDWORD pdwChallengeSize);
 	BOOL VerifySignatureChallengeResponse(__in DWORD dwRid, __in PBYTE ppChallenge, __in DWORD dwChallengeSize, __in PBYTE pResponse, __in DWORD dwResponseSize);
 	// copy of an enrollment between computers (the password stays encrypted for the card)
@@ -71,7 +73,7 @@ public:
 	BOOL ImportCredential(__in DWORD dwRid, __in_bcount(cbData) PBYTE pbData, __in DWORD cbData);
  private:
 	static CStoredCredentialManager* theSingleInstance;	
-	BOOL GetResponseFromCryptedChallenge(__in PBYTE ppChallenge, __in DWORD dwChallengeSize, __in PCCERT_CONTEXT pCertContext, __in PWSTR szPin, __out PBYTE *ppResponse, __out PDWORD pdwResponseSize);
+	BOOL GetResponseFromCryptedChallenge(__in PBYTE ppChallenge, __in DWORD dwChallengeSize, __in PCCERT_CONTEXT pCertContext, __in PWSTR szPin, __out PBYTE *ppResponse, __out PDWORD pdwResponseSize, __in_opt const EIDCardLocation* pCard = nullptr);
 	BOOL GetPasswordFromCryptedChallengeResponse(__in DWORD dwRid, __in PBYTE ppChallenge, __in DWORD dwChallengeSize, __in PBYTE pResponse, __in DWORD dwResponseSize, __out PWSTR *pszPassword);
 	BOOL GetPasswordFromSignatureChallengeResponse(__in DWORD dwRid, __in PBYTE ppChallenge, __in DWORD dwChallengeSize, __in PBYTE pResponse, __in DWORD dwResponseSize, __out PWSTR *pszPassword);
 	BOOL GetCertContextFromRid(__in DWORD dwRid, __out PCCERT_CONTEXT* ppContext, __out PBOOL fEncryptPassword);

@@ -11,6 +11,7 @@
 #define UNICODE
 #define _T(text) L##text
 #define __out
+#define __in_opt
 #undef __try
 #define __try do
 #define __leave break
@@ -90,11 +91,25 @@ struct CRYPT_KEY_PROV_INFO {
     DWORD dwKeySpec;
 };
 using PCRYPT_KEY_PROV_INFO = CRYPT_KEY_PROV_INFO*;
-using PCCERT_CONTEXT = const int*;
+struct CERT_PUBLIC_KEY_INFO {};
+using PCERT_PUBLIC_KEY_INFO = CERT_PUBLIC_KEY_INFO*;
+struct CertInfo { CERT_PUBLIC_KEY_INFO SubjectPublicKeyInfo; };
+struct CertContext { CertInfo* pCertInfo; };
+using PCCERT_CONTEXT = const CertContext*;
+constexpr DWORD X509_ASN_ENCODING = 1, NTE_BAD_PUBLIC_KEY = 0x80090015;
+struct EIDCardLocation { LPCTSTR ReaderName; USHORT ActivityCount; BOOL TrackActivity; };
 bool nativeVendorOnly = false;
 bool pinTest = false;
 bool certificateAcquires = true;
 bool certificateMatches = true;
+bool namedCertificateAcquires = false;
+BOOL CryptExportPublicKeyInfo(HCRYPTPROV, DWORD, DWORD, PCERT_PUBLIC_KEY_INFO, DWORD* size) {
+    *size = sizeof(CERT_PUBLIC_KEY_INFO);
+    return TRUE;
+}
+BOOL CertComparePublicKeyInfo(DWORD, PCERT_PUBLIC_KEY_INFO, const CERT_PUBLIC_KEY_INFO*) {
+    return certificateMatches;
+}
 DWORD pinCalls = 0;
 constexpr DWORD CRYPT_ACQUIRE_SILENT_FLAG = 64, CRYPT_ACQUIRE_USE_PROV_INFO_FLAG = 2;
 void* EIDAlloc(DWORD size) { return std::malloc(size); }
@@ -125,7 +140,7 @@ bool CryptDecrypt(HCRYPTKEY, void*, BOOL, DWORD, PBYTE, DWORD*) { return true; }
 void CryptDestroyKey(HCRYPTKEY) {}
 class CStoredCredentialManager {
 public:
-    BOOL GetResponseFromCryptedChallenge(PBYTE, DWORD, PCCERT_CONTEXT, PWSTR, PBYTE*, DWORD*);
+    BOOL GetResponseFromCryptedChallenge(PBYTE, DWORD, PCCERT_CONTEXT, PWSTR, PBYTE*, DWORD*, const EIDCardLocation*);
 };
 
 BOOL CryptAcquireContext(HCRYPTPROV* prov, LPCTSTR container, LPCTSTR, DWORD, DWORD) {
@@ -138,7 +153,11 @@ BOOL CryptAcquireContext(HCRYPTPROV* prov, LPCTSTR container, LPCTSTR, DWORD, DW
         if (pinTest) *prov = 1;
         return pinTest || card.alternateReaderAvailable;
     }
-    if (pinTest) return false;
+    if (pinTest) {
+        if (!namedCertificateAcquires || std::wstring(container) != L"native") return false;
+        *prov = 1;
+        return true;
+    }
     const auto attempt = card.acquireCalls++;
     if (card.acquireCalls == card.replaceOnAcquisition) card.activity += 2;
     card.lastError = card.acquireErrors[attempt < card.acquireErrors.size()
@@ -257,26 +276,72 @@ int main() {
     if (!ReopenForTest()) {
         std::fputs("FAIL vendor container on the observed reader must produce a usable context\n", stderr);
         allPassed = false;
+    } else {
+        std::puts("PASS native vendor name can reopen on the observed reader");
+    }
+    card.fallbackReader = "PICC";
+    if (ReopenForTest() || LegacyLookupForTest()) {
+        std::fputs("FAIL vendor or legacy lookup accepted a context from another reader\n", stderr);
+        allPassed = false;
+    } else {
+        std::puts("PASS vendor reopen and legacy lookup reject another reader");
+    }
+    card.fallbackReader = "ICC";
+    if (!LegacyLookupForTest()) {
+        std::fputs("FAIL legacy lookup rejected its matching named reader context\n", stderr);
+        allPassed = false;
+    } else {
+        std::puts("PASS legacy lookup accepts the expected reader");
     }
     nativeVendorOnly = false;
     pinTest = true;
     CStoredCredentialManager manager;
     BYTE challenge[1] = {0};
     wchar_t pin[] = L"fixture";
-    const int certificate = 1;
+    CertInfo info{};
+    const CertContext certificate{&info};
+    const EIDCardLocation location{L"ICC", 9, TRUE};
+    card = {{ERROR_SUCCESS}};
+    card.fallbackReader = "ICC";
     for (bool acquired : {false, true}) {
         certificateAcquires = acquired;
         certificateMatches = false;
         pinCalls = 0;
         PBYTE response = nullptr;
         DWORD size = 0;
-        const BOOL result = manager.GetResponseFromCryptedChallenge(challenge, 1, &certificate, pin, &response, &size);
+        const BOOL result = manager.GetResponseFromCryptedChallenge(challenge, 1, &certificate, pin, &response, &size, &location);
         EIDFree(response);
         if (result || pinCalls != 0) {
             std::fprintf(stderr, "FAIL PIN must remain unused when the %s\n",
                 acquired ? "key differs from the selected certificate" : "selected key cannot be opened");
             allPassed = false;
+        } else {
+            std::printf("PASS PIN remains unused when the %s\n",
+                acquired ? "key differs from the selected certificate" : "selected key cannot be opened");
         }
     }
+    certificateAcquires = false;
+    namedCertificateAcquires = true;
+    certificateMatches = true;
+    auto checkPin = [&](const char* test, bool expected) {
+        pinCalls = 0;
+        PBYTE response = nullptr;
+        DWORD size = 0;
+        const BOOL result = manager.GetResponseFromCryptedChallenge(challenge, 1, &certificate, pin, &response, &size, &location);
+        EIDFree(response);
+        if (result != expected || pinCalls != (expected ? 1u : 0u)) {
+            std::fprintf(stderr, "FAIL %s\n", test);
+            allPassed = false;
+        } else {
+            std::printf("PASS %s\n", test);
+        }
+    };
+    card.fallbackReader = "PICC";
+    checkPin("wrong reader never receives the PIN even when the key matches", false);
+    card.fallbackReader = "ICC";
+    card.activity = 11;
+    checkPin("replacement on the same reader never receives the PIN", false);
+    card.activity = 9;
+    checkPin("matching certificate, reader and insertion can present the PIN", true);
     return allPassed ? 0 : 1;
 }

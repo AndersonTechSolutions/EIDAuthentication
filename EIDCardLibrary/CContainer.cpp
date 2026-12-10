@@ -168,6 +168,11 @@ BOOL CContainer::Erase()
 					CRYPT_DELETEKEYSET);
 }
 
+EIDCardLocation CContainer::GetCardLocation() const
+{
+	return {_szReaderName, _ActivityCount, TRUE};
+}
+
 BOOL CContainer::IsOnReader(LPCTSTR szReaderName)
 {
 	return _tcscmp(_szReaderName,szReaderName) == 0;

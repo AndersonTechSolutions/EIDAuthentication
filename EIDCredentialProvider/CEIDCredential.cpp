@@ -224,6 +224,7 @@ VOID CEIDCredential::CompletePending()
 {
 	CStoredCredentialManager* manager = CStoredCredentialManager::Instance();
 	PCCERT_CONTEXT pCertContext = _pContainer->GetCertificate();
+	const EIDCardLocation card = _pContainer->GetCardLocation();
 	if (_eMode == EidTileEnroll)
 	{
 		DWORD dwRid = GetRidFromUsername(_szPendingAccount);
@@ -241,7 +242,7 @@ VOID CEIDCredential::CompletePending()
 		}
 		// GetSerialization stopped an explicitly refused PIN before the logon; decrypting the stored
 		// password here still proves that the stored credential works with this card and PIN
-		if (!manager->GetPassword(dwRid, pCertContext, _szPendingPin, &szCheck))
+		if (!manager->GetPassword(dwRid, pCertContext, _szPendingPin, &szCheck, &card))
 		{
 			DWORD dwError = GetLastError();
 			manager->RemoveStoredCredential(dwRid);
@@ -726,6 +727,7 @@ HRESULT CEIDCredential::GetSerialization(
     PWSTR pwzPassword = NULL;
     PWSTR pwzProtectedPassword = NULL;
     PCWSTR szMissing = NULL;
+    const EIDCardLocation card = _pContainer->GetCardLocation();
 
     *pcpgsr = CPGSR_NO_CREDENTIAL_NOT_FINISHED;
     ClearPending();
@@ -779,7 +781,7 @@ HRESULT CEIDCredential::GetSerialization(
             // decrypt in CompletePending still decides.
             PCCERT_CONTEXT pCheckCert = _pContainer->GetCertificate();
             BOOL fPinPresented = FALSE;
-            BOOL fPinOk = pCheckCert && CStoredCredentialManager::Instance()->CheckCardPin(pCheckCert, pwzPin, &fPinPresented);
+            BOOL fPinOk = pCheckCert && CStoredCredentialManager::Instance()->CheckCardPin(pCheckCert, pwzPin, &fPinPresented, &card);
             DWORD dwPinError = fPinOk ? 0 : GetLastError();
             if (pCheckCert)
             {
@@ -841,9 +843,16 @@ HRESULT CEIDCredential::GetSerialization(
             {
                 // the card decrypts the stored password (this checks the PIN)
                 PWSTR szPassword = NULL;
-                if (!CStoredCredentialManager::Instance()->GetPassword(_dwRid, _pContainer->GetCertificate(), pwzPin, &szPassword))
+                PCCERT_CONTEXT certificate = _pContainer->GetCertificate();
+                BOOL fPassword = certificate && CStoredCredentialManager::Instance()->GetPassword(
+                    _dwRid, certificate, pwzPin, &szPassword, &card);
+                DWORD dwError = fPassword ? ERROR_SUCCESS : GetLastError();
+                if (certificate)
                 {
-                    DWORD dwError = GetLastError();
+                    CertFreeCertificateContext(certificate);
+                }
+                if (!fPassword)
+                {
                     NTSTATUS ntsStatus;
                     EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"GetPassword 0x%08x", dwError);
                     switch(dwError)

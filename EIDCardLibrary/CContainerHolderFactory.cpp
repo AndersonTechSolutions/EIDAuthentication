@@ -209,16 +209,21 @@ BOOL CContainerHolderFactory<T>::ConnectNotificationGeneric(__in LPCTSTR szReade
 
 #endif
 			std::basic_string<TCHAR> containerName(szWideContainerName);
-			if (fTrackInsertion && containerName.compare(0, 4, _T("\\\\.\\")) != 0)
+			const BOOL fBareName = containerName.compare(0, 4, _T("\\\\.\\")) != 0;
+			if (fTrackInsertion && fBareName)
 			{
 				containerName.insert(0, szMainContainerName);
 			}
-			if ((!fTrackInsertion || containerName.compare(0, _tcslen(szMainContainerName), szMainContainerName) == 0)
-				&& CryptAcquireContext(&hProv,
-				containerName.c_str(),
-				szProviderName,
-				PROV_RSA_FULL,
-				CRYPT_SILENT))
+			LPCTSTR szOpenedName = containerName.c_str();
+			BOOL fOpened = (!fTrackInsertion || containerName.compare(0, _tcslen(szMainContainerName), szMainContainerName) == 0)
+				&& CryptAcquireContext(&hProv, szOpenedName, szProviderName, PROV_RSA_FULL, CRYPT_SILENT);
+			if (!fOpened && fTrackInsertion && fBareName)
+			{
+				// Vendor CSPs can accept the native name without supporting reader-qualified syntax.
+				szOpenedName = szWideContainerName;
+				fOpened = CryptAcquireContext(&hProv, szOpenedName, szProviderName, PROV_RSA_FULL, CRYPT_SILENT);
+			}
+			if (fOpened && (!fTrackInsertion || SchContextMatchesReader(hProv, szReaderName)))
 			{
 				for (DWORD i = 0; i < dwKeyNumMax; i++)
 				{
@@ -235,21 +240,21 @@ BOOL CContainerHolderFactory<T>::ConnectNotificationGeneric(__in LPCTSTR szReade
 								0))
 						{
 							CreateItemFromCertificateBlob(hProv, szReaderName,szCardName,szProviderName,
-								containerName.c_str(), pKeySpecs[i],ActivityCount, Data, DataSize, fTrackInsertion);
+								szOpenedName, pKeySpecs[i],ActivityCount, Data, DataSize, fTrackInsertion);
 						}
 						CryptDestroyKey(hKey);
 						hKey = NULL;
 					}
 				}
 			}
-			CryptReleaseContext(hProv, 0);
+			if (fOpened) CryptReleaseContext(hProv, 0);
 			hProv = NULL;
 		}
 		dwFlags = CRYPT_NEXT;
 		dwContainerNameLen = 1024;
 		EIDFree(szWideContainerName);
 	}
-	if (dwFlags == CRYPT_FIRST)
+	if (dwFlags == CRYPT_FIRST && (!fTrackInsertion || SchContextMatchesReader(HCryptProv, szReaderName)))
 	{
 		EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"CryptGetProvParam 0x%08x - creating containers manually",GetLastError());
 		// the default container can be enumerated but PP_ENUMCONTAINERS doesn't work
