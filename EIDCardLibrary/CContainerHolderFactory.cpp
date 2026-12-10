@@ -22,6 +22,7 @@
 #include "../EIDCardLibrary/GPO.h"
 #include <lm.h>
 #include <WinCred.h>
+#include <string>
 
 
 template <typename T> 
@@ -63,14 +64,14 @@ HRESULT CContainerHolderFactory<T>::SetUsageScenario(
 }
 
 template <typename T> 
-BOOL CContainerHolderFactory<T>::ConnectNotification(__in LPCTSTR szReaderName,__in LPCTSTR szCardName, __in USHORT ActivityCount)
+BOOL CContainerHolderFactory<T>::ConnectNotification(__in LPCTSTR szReaderName,__in LPCTSTR szCardName, __in USHORT ActivityCount, __in BOOL fTrackInsertion)
 {
-	return ConnectNotificationGeneric(szReaderName,szCardName, ActivityCount);
+	return ConnectNotificationGeneric(szReaderName,szCardName, ActivityCount,fTrackInsertion);
 }
 
 // called to enumerate the credential built with a CContainer
 template <typename T> 
-BOOL CContainerHolderFactory<T>::ConnectNotificationGeneric(__in LPCTSTR szReaderName,__in LPCTSTR szCardName, __in USHORT ActivityCount)
+BOOL CContainerHolderFactory<T>::ConnectNotificationGeneric(__in LPCTSTR szReaderName,__in LPCTSTR szCardName, __in USHORT ActivityCount, __in BOOL fTrackInsertion)
 {
 	HCRYPTPROV HCryptProv,hProv=NULL;
 	BOOL bStatus;
@@ -134,7 +135,7 @@ BOOL CContainerHolderFactory<T>::ConnectNotificationGeneric(__in LPCTSTR szReade
 		}
 		EIDCardLibraryTrace(WINEVENT_LEVEL_INFO,L"CryptAcquireContext 0x%08x card busy - retry %d",dwError,dwTry);
 		Sleep(200);
-		if (!SchIsCardInReader(szReaderName, ActivityCount))
+		if (!SchIsCardInReader(szReaderName, ActivityCount, fTrackInsertion))
 		{
 			fCardRemoved = TRUE;
 			break;
@@ -150,6 +151,12 @@ BOOL CContainerHolderFactory<T>::ConnectNotificationGeneric(__in LPCTSTR szReade
 			EIDFree(szMainContainerName);
 			return FALSE;
 		}
+		// The readerless fallback can select a different card.
+		if (fTrackInsertion)
+		{
+			EIDFree(szMainContainerName);
+			return FALSE;
+		}
 		// for the spanish EID
 		bStatus = CryptAcquireContext(&HCryptProv,
 				NULL,
@@ -162,6 +169,12 @@ BOOL CContainerHolderFactory<T>::ConnectNotificationGeneric(__in LPCTSTR szReade
 			EIDFree(szMainContainerName);
 			return FALSE;
 		}
+	}
+	if (fTrackInsertion && !SchIsCardInReader(szReaderName, ActivityCount, TRUE))
+	{
+		CryptReleaseContext(HCryptProv,0);
+		EIDFree(szMainContainerName);
+		return FALSE;
 	}
 	DWORD dwFlags = CRYPT_FIRST;
 	/* Enumerate all the containers */
@@ -186,9 +199,14 @@ BOOL CContainerHolderFactory<T>::ConnectNotificationGeneric(__in LPCTSTR szReade
 			_tcscpy_s(szWideContainerName,_tcslen(szContainerName)+1,szContainerName);
 
 #endif
-			// create a CContainer item
-			if (CryptAcquireContext(&hProv,
-				szWideContainerName,
+			std::basic_string<TCHAR> containerName(szWideContainerName);
+			if (fTrackInsertion && containerName.compare(0, 4, _T("\\\\.\\")) != 0)
+			{
+				containerName.insert(0, szMainContainerName);
+			}
+			if ((!fTrackInsertion || containerName.compare(0, _tcslen(szMainContainerName), szMainContainerName) == 0)
+				&& CryptAcquireContext(&hProv,
+				containerName.c_str(),
 				szProviderName,
 				PROV_RSA_FULL,
 				CRYPT_SILENT))
@@ -208,7 +226,7 @@ BOOL CContainerHolderFactory<T>::ConnectNotificationGeneric(__in LPCTSTR szReade
 								0))
 						{
 							CreateItemFromCertificateBlob(hProv, szReaderName,szCardName,szProviderName,
-								szWideContainerName, pKeySpecs[i],ActivityCount, Data, DataSize);
+								containerName.c_str(), pKeySpecs[i],ActivityCount, Data, DataSize, fTrackInsertion);
 						}
 						CryptDestroyKey(hKey);
 						hKey = NULL;
@@ -241,7 +259,7 @@ BOOL CContainerHolderFactory<T>::ConnectNotificationGeneric(__in LPCTSTR szReade
 						0))
 				{
 					CreateItemFromCertificateBlob(hProv, szReaderName,szCardName,szProviderName,
-						szMainContainerName, pKeySpecs[i],ActivityCount, Data, DataSize);
+						szMainContainerName, pKeySpecs[i],ActivityCount, Data, DataSize, fTrackInsertion);
 				}
 				CryptDestroyKey(hKey);
 				hKey = NULL;
@@ -252,6 +270,11 @@ BOOL CContainerHolderFactory<T>::ConnectNotificationGeneric(__in LPCTSTR szReade
 	EIDFree(szMainContainerName);
 	this->Lock();
 	BOOL fCredentialAdded = _CredentialList.size() > ulCredentialCount;
+	if (fCredentialAdded && fTrackInsertion && !SchIsCardInReader(szReaderName, ActivityCount, TRUE))
+	{
+		DisconnectNotification(szReaderName);
+		fCredentialAdded = FALSE;
+	}
 	this->Unlock();
 	return fCredentialAdded;
 }
@@ -276,7 +299,7 @@ BOOL CContainerHolderFactory<T>::CreateItemFromCertificateBlob(__in HCRYPTPROV h
 																__in LPCTSTR szReaderName,__in LPCTSTR szCardName,
 															   __in LPCTSTR szProviderName, __in LPCTSTR szWideContainerName,
 															   __in DWORD KeySpec, __in USHORT ActivityCount,
-															   __in PBYTE Data, __in DWORD DataSize)
+															   __in PBYTE Data, __in DWORD DataSize, __in BOOL fTrackInsertion)
 {
 	BOOL fReturn = FALSE;
 	PCCERT_CONTEXT pCertContext = NULL;
@@ -405,9 +428,12 @@ BOOL CContainerHolderFactory<T>::CreateItemFromCertificateBlob(__in HCRYPTPROV h
 		EIDCardLibraryTrace(WINEVENT_LEVEL_VERBOSE,L"Creating container szProviderName='%s'", szProviderName);
 		EIDCardLibraryTrace(WINEVENT_LEVEL_VERBOSE,L"Creating container szWideContainerName='%s' KeySpec=%d ActivityCount=%d",
 				szWideContainerName, KeySpec, ActivityCount);
-		fSuccess = CreateContainer(szReaderName, szCardName, szProviderName, szWideContainerName, KeySpec, ActivityCount, pCertContext);
-		if (!fSuccess) __leave;
-		fReturn = TRUE;
+		fReturn = FALSE;
+		if (fTrackInsertion && !SchIsCardInReader(szReaderName, ActivityCount, TRUE))
+		{
+			__leave;
+		}
+		fReturn = CreateContainer(szReaderName, szCardName, szProviderName, szWideContainerName, KeySpec, ActivityCount, pCertContext);
 	}
 	__finally
 	{

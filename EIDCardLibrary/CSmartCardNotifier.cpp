@@ -230,6 +230,16 @@ LONG CSmartCardConnectionNotifier::WaitForSmartCardInsertion()
 			{
 				// pvUserData holds the EID_READER_* flags of this reader
 				DWORD_PTR dwReaderFlags = (DWORD_PTR) rgscState[dwI].pvUserData;
+				// Activity can advance through removal and reinsertion while Callback is running.
+				if ((rgscState[dwI].dwEventState & SCARD_STATE_PRESENT) &&
+					(rgscState[dwI].dwCurrentState >> 16) != (rgscState[dwI].dwEventState >> 16))
+				{
+					if (dwReaderFlags & EID_READER_REPORTED)
+					{
+						Callback(EIDCPRSDisconnected,rgscState[dwI].szReader, NULL, 0);
+					}
+					dwReaderFlags = 0;
+				}
 				if (!(SCARD_STATE_MUTE & rgscState[dwI].dwEventState))
 				{
 					// Report the status for all the reader where a change has been detected.
@@ -267,7 +277,7 @@ LONG CSmartCardConnectionNotifier::WaitForSmartCardInsertion()
 										rgscState[dwI].rgbAtr[dwJ * 8 + 7]
 									);
 								}
-								Status = SCardListCards(_hSCardContext,rgscState[dwI].rgbAtr,NULL,NULL, (LPTSTR)&pmszCards,&cch );
+								Status = SCardListCards(_hSCardContext,rgscState[dwI].rgbAtr,NULL,0, (LPTSTR)&pmszCards,&cch );
 								if (Status != SCARD_S_SUCCESS)
 								{
 									EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Unable to retrieve smart card name 0x%08x",Status);

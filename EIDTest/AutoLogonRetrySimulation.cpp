@@ -97,9 +97,10 @@ void SCardFreeMemory(SCARDCONTEXT, void*) {}
 
 bool allPassed = true;
 void ExpectRetry(const char* test, SimulatedCard input, bool success,
-                 DWORD acquireCalls, DWORD waitedMs, DWORD fallbackCalls) {
+                 DWORD acquireCalls, DWORD waitedMs, DWORD fallbackCalls,
+                 BOOL trackInsertion = TRUE, USHORT activityCount = 9) {
     card = input;
-    const BOOL result = AcquireForTest();
+    const BOOL result = AcquireForTest(trackInsertion, activityCount);
     if (result != success || card.acquireCalls != acquireCalls ||
         card.waitedMs != waitedMs || card.fallbackCalls != fallbackCalls || card.checkedWrongReader) {
         std::fprintf(stderr, "FAIL %s: result=%d, attempts=%u, wait=%u ms, fallback=%u\n",
@@ -135,6 +136,11 @@ int main() {
         switchedDuringAcquire, false, 2, 200, 0);
     ExpectRetry("ordinary acquisition failure stays reader-bound during an observed insertion",
         {{NTE_BAD_KEYSET}}, false, 1, 0, 0);
+    ExpectRetry("legacy callers retain the ordinary CSP fallback",
+        {{NTE_BAD_KEYSET}}, false, 1, 0, 1, FALSE, 0);
+    switchedDuringAcquire.activity = 0;
+    ExpectRetry("observed activity zero is checked like any other count",
+        switchedDuringAcquire, false, 2, 200, 0, TRUE, 0);
     SCARD_READERSTATE reader{L"ICC", 0, (9u << 16) | SCARD_STATE_PRESENT | SCARD_STATE_CHANGED};
     ObserveReader(reader, true);
     reader.dwEventState |= SCARD_STATE_EXCLUSIVE;

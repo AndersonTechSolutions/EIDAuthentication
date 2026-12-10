@@ -68,6 +68,10 @@ CEIDProvider::~CEIDProvider()
 		_pSmartCardConnectionNotifier->Stop();
 		delete _pSmartCardConnectionNotifier;
 	}
+    if (_pAutoLogonCredential)
+    {
+        _pAutoLogonCredential->Release();
+    }
     DllRelease();
 	EIDCardLibraryTrace(WINEVENT_LEVEL_INFO,L"Deletion");
 }
@@ -91,7 +95,7 @@ void CEIDProvider::Callback(EID_CREDENTIAL_PROVIDER_READER_STATE Message, __in L
 				_pcpe->CredentialsChanged(_upAdviseContext);
 				Sleep(100);
 			}
-			BOOL fCredentialAdded = _CredentialList.ConnectNotification(szReader,szCardName,ActivityCount);
+			BOOL fCredentialAdded = _CredentialList.ConnectNotification(szReader,szCardName,ActivityCount,TRUE);
 			if (_pMessageCredential) _pMessageCredential->SetStatus(EndReading);
 			// auto logon only when the user inserts the card : a card left in the reader
 			// must not unlock the session again as soon as it is locked
@@ -432,6 +436,11 @@ HRESULT CEIDProvider::GetCredentialCount(
 {
 	BOOL fAutoLogon = FALSE;
 	_CredentialList.Lock();
+	if (_pAutoLogonCredential)
+	{
+		_pAutoLogonCredential->Release();
+		_pAutoLogonCredential = nullptr;
+	}
 	BOOL fPending = !_AutoLogonPendingReaders.empty();
 	if (_fDontShowAnything)
 	{
@@ -467,6 +476,11 @@ HRESULT CEIDProvider::GetCredentialCount(
 					_AutoLogonPendingReaders.clear();
 					CEIDCredential* pCredential = _CredentialList.GetContainerHolderAt(0);
 					fAutoLogon = pCredential && pCredential->HasAutoLogonPin();
+					if (fAutoLogon)
+					{
+						pCredential->AddRef();
+						_pAutoLogonCredential = pCredential;
+					}
 					EIDCardLibraryTrace(WINEVENT_LEVEL_INFO,L"Auto logon %s", fAutoLogon ? L"submitted" : L"skipped: no PIN stored");
 				}
 			}
@@ -502,40 +516,27 @@ HRESULT CEIDProvider::GetCredentialAt(
     ICredentialProviderCredential** ppcpc
     )
 {
-    HRESULT hr;
-	// Make sure the parameters are valid.
-    if (ppcpc)
+    if (!ppcpc)
     {
-        _CredentialList.Lock();
-		if (_CredentialList.HasContainerHolder())
-        {
-			CEIDCredential* EIDCredential = _CredentialList.GetContainerHolderAt(dwIndex);
-			if (EIDCredential != NULL)
-			{
-				hr = EIDCredential->QueryInterface(IID_ICredentialProviderCredential, reinterpret_cast<void**>(ppcpc));
-			}
-			else
-			{
-				hr = E_INVALIDARG;
-				EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"EIDCredential NULL");
-			}
-			
-        }
-        else
-        {
-            hr = _pMessageCredential->QueryInterface(IID_ICredentialProviderCredential, reinterpret_cast<void**>(ppcpc));
-        }
-		_CredentialList.Unlock();
+        return E_INVALIDARG;
     }
-    else
+    *ppcpc = nullptr;
+    HRESULT hr = E_INVALIDARG;
+    _CredentialList.Lock();
+    CEIDCredential* credential = _CredentialList.GetContainerHolderAt(dwIndex);
+    if (_pAutoLogonCredential && dwIndex == 0 && credential != _pAutoLogonCredential)
     {
-        hr = E_INVALIDARG;
-		EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"ppcpc NULL");
+        EIDCardLibraryTrace(WINEVENT_LEVEL_INFO,L"Auto logon skipped: enumerated credential changed");
     }
-    if (!SUCCEEDED(hr))
-	{
-		EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"not SUCCEEDED hr=0x%08x",hr);
-	}
+    else if (credential)
+    {
+        hr = credential->QueryInterface(IID_ICredentialProviderCredential, reinterpret_cast<void**>(ppcpc));
+    }
+    else if (dwIndex == 0 && !_CredentialList.HasContainerHolder() && _pMessageCredential)
+    {
+        hr = _pMessageCredential->QueryInterface(IID_ICredentialProviderCredential, reinterpret_cast<void**>(ppcpc));
+    }
+    _CredentialList.Unlock();
     return hr;
 }
 

@@ -55,7 +55,7 @@ BOOL SchGetProviderNameFromCardName(__in LPCTSTR szCardName, __out LPTSTR szProv
 	return TRUE;
 }
 
-BOOL SchIsCardInReader(__in LPCTSTR szReaderName, __in USHORT ActivityCount)
+BOOL SchIsCardInReader(__in LPCTSTR szReaderName, __in USHORT ActivityCount, __in BOOL fTrackInsertion)
 {
 	SCARDCONTEXT hSCardContext;
 	LONG lCardStatus;
@@ -76,7 +76,7 @@ BOOL SchIsCardInReader(__in LPCTSTR szReaderName, __in USHORT ActivityCount)
 		return FALSE;
 	}
 	return (ReaderState.dwEventState & SCARD_STATE_PRESENT) != 0
-		&& (ActivityCount == 0 || (ReaderState.dwEventState >> 16) == ActivityCount);
+		&& (!fTrackInsertion || (ReaderState.dwEventState >> 16) == ActivityCount);
 }
 
 // the string must be freed using RpcStringFree

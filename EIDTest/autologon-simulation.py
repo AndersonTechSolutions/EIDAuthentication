@@ -21,13 +21,12 @@ def retry_code():
     utils = (tests.parent / "EIDCardLibrary/CertificateUtilities.cpp").read_text()
     presence_check = function_definition(utils, "SchIsCardInReader")
     return presence_check + """
-BOOL AcquireForTest() {
+BOOL AcquireForTest(BOOL fTrackInsertion, USHORT ActivityCount) {
     HCRYPTPROV HCryptProv;
     BOOL bStatus;
     wchar_t szMainContainerName[] = L"ICC";
     LPCTSTR szProviderName = L"provider";
     LPCTSTR szReaderName = L"ICC";
-    USHORT ActivityCount = 9;
 """ + factory[start:end] + "    return bStatus;\n}\n"
 
 

@@ -121,6 +121,8 @@ private:
 	// Guarded by the _CredentialList lock : pruned with the removal of the reader's credentials,
 	// consumed by GetCredentialCount
 	std::set<std::wstring>					_AutoLogonPendingReaders;
+	// Hold a reference until the next enumeration so index 0 cannot substitute another tile.
+	CEIDCredential* _pAutoLogonCredential = nullptr;
 	CContainerHolderFactory<CEIDCredential>	_CredentialList;
 	CSmartCardConnectionNotifier*			_pSmartCardConnectionNotifier;
 };

@@ -28,21 +28,21 @@ public:
 	HRESULT SetUsageScenario(__in CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus,__in DWORD dwFlags);
 	BOOL DisconnectNotification(__in LPCTSTR szReaderName);
 	// TRUE when the card added at least one credential
-	BOOL ConnectNotification(__in LPCTSTR szReaderName,__in LPCTSTR szCardName, __in USHORT ActivityCount);
+	BOOL ConnectNotification(__in LPCTSTR szReaderName,__in LPCTSTR szCardName, __in USHORT ActivityCount, __in BOOL fTrackInsertion = FALSE);
 	BOOL CContainerHolderFactory<T>::CreateContainer(__in LPCTSTR szReaderName,__in LPCTSTR szCardName,
 															   __in LPCTSTR szProviderName, __in LPCTSTR szWideContainerName,
 															   __in DWORD KeySpec, __in USHORT ActivityCount, __in PCCERT_CONTEXT pCertContext);
 	BOOL CreateItemFromCertificateBlob(__in HCRYPTPROV hProv, __in LPCTSTR szReaderName,__in LPCTSTR szCardName,
 															   __in LPCTSTR szProviderName, __in LPCTSTR szContainerName,
 															   __in DWORD KeySpec, __in USHORT ActivityCount,
-															   __in PBYTE Data, __in DWORD DataSize);
+															   __in PBYTE Data, __in DWORD DataSize, __in BOOL fTrackInsertion);
 	VOID Lock();
 	VOID Unlock();
 	BOOL HasContainerHolder();
 	DWORD ContainerHolderCount();
 	T* GetContainerHolderAt(DWORD dwIndex);
 private:
-	BOOL ConnectNotificationGeneric(__in LPCTSTR szReaderName,__in LPCTSTR szCardName, __in USHORT ActivityCount);
+	BOOL ConnectNotificationGeneric(__in LPCTSTR szReaderName,__in LPCTSTR szCardName, __in USHORT ActivityCount, __in BOOL fTrackInsertion);
 	BOOL ConnectNotificationBeid(__in LPCTSTR szReaderName,__in LPCTSTR szCardName, __in USHORT ActivityCount);
 	BOOL CleanList();
 	CREDENTIAL_PROVIDER_USAGE_SCENARIO _cpus;
