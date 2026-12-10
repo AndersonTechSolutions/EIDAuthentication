@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <aclapi.h>
 #include <sddl.h>
+#include <cstdio>
 
 #include "ProtectedEnrollmentFrame.h"
 #include "../EIDCardLibrary/ProtectedEnrollment.h"
@@ -10,6 +11,18 @@
 namespace
 {
     using namespace ProtectedEnrollment;
+
+    bool Refuse(const char* stage, DWORD status = GetLastError())
+    {
+        char message[128];
+        const int length = std::snprintf(message, sizeof(message),
+            "Protected enrollment IPC refused at %s (Windows %lu)\r\n", stage, status);
+        const HANDLE error = GetStdHandle(STD_ERROR_HANDLE);
+        DWORD written = 0;
+        if (length > 0 && static_cast<size_t>(length) < sizeof(message) && error && error != INVALID_HANDLE_VALUE)
+            WriteFile(error, message, length, &written, nullptr);
+        return false;
+    }
 
     bool IsSystemProcess(HANDLE process)
     {
@@ -84,20 +97,31 @@ namespace
         DWORD pipeFlags = 0;
         DWORD pipeMode = 0;
         DWORD instances = 0;
-        if (GetFileType(pipe) != FILE_TYPE_PIPE
-            || !GetHandleInformation(pipe, &handleFlags) || !(handleFlags & HANDLE_FLAG_INHERIT)
-            || !GetNamedPipeInfo(pipe, &pipeFlags, nullptr, nullptr, &instances)
-            || pipeFlags != PIPE_SERVER_END || instances != 1
-            || !GetNamedPipeHandleStateW(pipe, &pipeMode, nullptr, nullptr, nullptr, nullptr, 0)
-            || (pipeMode & (PIPE_NOWAIT | PIPE_READMODE_MESSAGE)) || !HasSystemOnlyAccess(pipe))
-            return false;
+        if (GetFileType(pipe) != FILE_TYPE_PIPE)
+            return Refuse("pipe type");
+        if (!GetHandleInformation(pipe, &handleFlags))
+            return Refuse("handle flags");
+        if (!(handleFlags & HANDLE_FLAG_INHERIT))
+            return Refuse("handle inheritance", handleFlags);
+        if (!GetNamedPipeInfo(pipe, &pipeFlags, nullptr, nullptr, &instances))
+            return Refuse("pipe information");
+        if (pipeFlags != PIPE_SERVER_END || instances != 1)
+            return Refuse("server pipe configuration", pipeFlags);
+        if (!GetNamedPipeHandleStateW(pipe, &pipeMode, nullptr, nullptr, nullptr, nullptr, 0))
+            return Refuse("pipe state");
+        if (pipeMode & (PIPE_NOWAIT | PIPE_READMODE_MESSAGE))
+            return Refuse("pipe mode", pipeMode);
+        if (!HasSystemOnlyAccess(pipe))
+            return Refuse("pipe ACL");
 
         WCHAR clientName[256];
-        // For a local connection, NPFS returns ERROR_PIPE_LOCAL instead of a computer name.
-        // Any other failure is a refusal, as is every successful remote client name query.
-        if (clientComputer(pipe, clientName, sizeof(clientName)) || GetLastError() != ERROR_PIPE_LOCAL)
-            return false;
-        return clientPid(pipe, &pid) && pid != 0;
+        if (clientComputer(pipe, clientName, sizeof(clientName)))
+            return Refuse("client computer resolved", ERROR_SUCCESS);
+        if (GetLastError() != ERROR_PIPE_LOCAL)
+            return Refuse("client computer");
+        if (!clientPid(pipe, &pid) || !pid)
+            return Refuse("client process");
+        return true;
     }
 
     bool HasProtectedPipePeers(HANDLE requestPipe, HANDLE replyPipe)
@@ -225,16 +249,32 @@ namespace
 
 extern "C" VOID CALLBACK ProtectedEnrollmentV1(HWND, HINSTANCE, LPSTR command, int)
 {
-    if (!command || *command || !IsUnimpersonatedSystem())
+    if (!IsUnimpersonatedSystem())
         return;
+    if (!command || *command)
+    {
+        Refuse("rundll32 arguments", ERROR_INVALID_PARAMETER);
+        return;
+    }
 
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     GetStartupInfoW(&startup);
-    if (!(startup.dwFlags & STARTF_USESTDHANDLES)
-        || !HasProtectedPipePeers(startup.hStdInput, startup.hStdOutput)
-        || !WriteResponse(startup.hStdOutput, ResponseKind::Ready, ERROR_SUCCESS))
+    if (!(startup.dwFlags & STARTF_USESTDHANDLES))
+    {
+        Refuse("startup standard handles", ERROR_INVALID_HANDLE);
         return;
+    }
+    if (!HasProtectedPipePeers(startup.hStdInput, startup.hStdOutput))
+    {
+        Refuse("peer validation");
+        return;
+    }
+    if (!WriteResponse(startup.hStdOutput, ResponseKind::Ready, ERROR_SUCCESS))
+    {
+        Refuse("ready write");
+        return;
+    }
 
     BYTE revision[RevisionSize]{};
     const DWORD status = ReadRequest(startup.hStdInput, revision);

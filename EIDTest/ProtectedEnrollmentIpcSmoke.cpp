@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <lmerr.h>
+#include <io.h>
 #include <sddl.h>
 
 #include <cstdio>
@@ -70,10 +71,10 @@ namespace
 
     HANDLE Launch(LPCWSTR dll, HANDLE request, HANDLE response)
     {
-        SECURITY_ATTRIBUTES inheritable{sizeof(inheritable), nullptr, TRUE};
-        HANDLE error = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-            &inheritable, OPEN_EXISTING, 0, nullptr);
-        Require(error != INVALID_HANDLE_VALUE, "CreateFile on NUL failed");
+        const HANDLE source = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(logFile)));
+        HANDLE error = nullptr;
+        Require(DuplicateHandle(GetCurrentProcess(), source, GetCurrentProcess(), &error, 0, TRUE,
+            DUPLICATE_SAME_ACCESS), "Unable to inherit the smoke log as child stderr");
         HANDLE handles[] = {request, response, error};
 
         SIZE_T attributesSize = 0;
@@ -113,6 +114,8 @@ namespace
 
     void CheckReply(HANDLE pipe, BYTE kind, DWORD status)
     {
+        std::fprintf(logFile, "Waiting for response type %u\n", static_cast<unsigned>(kind));
+        std::fflush(logFile);
         BYTE reply[28]{};
         DWORD pending = 0;
         const ULONGLONG end = GetTickCount64() + TimeoutMs;
