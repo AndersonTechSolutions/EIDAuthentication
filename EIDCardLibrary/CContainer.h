@@ -36,6 +36,7 @@ class CContainer
 	DWORD GetKeySpec();
 
 	PCCERT_CONTEXT GetCertificate();
+	EIDCardLocation GetCardLocation() const;
 	BOOL IsOnReader(__in LPCTSTR szReaderName);
 	
 	PEID_SMARTCARD_CSP_INFO GetCSPInfo();

@@ -20,6 +20,7 @@
 #include "EIDCardLibrary.h"
 #include "Tracing.h"
 #include "GPO.h"
+#include "CertificateUtilities.h"
 
 #pragma comment(lib,"Crypt32")
 
@@ -36,7 +37,7 @@ PCCERT_CONTEXT GetCertificateFromCspInfo(__in PEID_SMARTCARD_CSP_INFO pCspInfo)
 	DWORD DataSize = ARRAYSIZE(Data);
 	LPTSTR szContainerName = pCspInfo->bBuffer + pCspInfo->nContainerNameOffset;
 	LPTSTR szProviderName = pCspInfo->bBuffer + pCspInfo->nCSPNameOffset;
-//	LPTSTR szReaderName = pCspInfo->bBuffer + pCspInfo->nReaderNameOffset;
+	LPTSTR szReaderName = pCspInfo->bBuffer + pCspInfo->nReaderNameOffset;
 //	LPTSTR szCardName = pCspInfo->bBuffer + pCspInfo->nCardNameOffset;
 	HCRYPTKEY phUserKey = NULL;
 	BOOL fResult;
@@ -49,19 +50,22 @@ PCCERT_CONTEXT GetCertificateFromCspInfo(__in PEID_SMARTCARD_CSP_INFO pCspInfo)
 			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Policy denies AT_SIGNATURE Key");
 			__leave;
 		}
+		if (!szReaderName[0] || !szContainerName[0])
+		{
+			dwError = NTE_BAD_KEYSET;
+			__leave;
+		}
 		fResult = CryptAcquireContext(&hProv,szContainerName,szProviderName,PROV_RSA_FULL, CRYPT_SILENT);
 		if (!fResult)
 		{
 			dwError = GetLastError();
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"CryptAcquireContext : 0x%08x container='%s' provider='%s'",GetLastError(),szContainerName,szProviderName);
-			EIDCardLibraryTrace(WINEVENT_LEVEL_VERBOSE,L"PIV fallback");
-			fResult = CryptAcquireContext(&hProv,NULL,szProviderName,PROV_RSA_FULL, CRYPT_SILENT);
-			if (!fResult)
-			{
-				dwError = GetLastError();
-				EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"CryptAcquireContext : 0x%08x",GetLastError());
-				__leave;
-			}
+			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"CryptAcquireContext : 0x%08x",dwError);
+			__leave;
+		}
+		if (!SchContextMatchesReader(hProv, szReaderName))
+		{
+			dwError = NTE_BAD_KEYSET;
+			__leave;
 		}
 		if (!CryptGetUserKey(hProv, pCspInfo->KeySpec, &phUserKey))
 		{

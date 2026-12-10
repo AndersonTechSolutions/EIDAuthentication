@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 using DWORD = unsigned long;
@@ -17,6 +18,11 @@ using USHORT = unsigned short;
 constexpr bool TRUE = true, FALSE = false;
 constexpr int Reading = 0, EndReading = 1, CPUS_LOGON = 2, CPUS_UNLOCK_WORKSTATION = 3;
 constexpr int AutoLogonOnCardInsert = 0, scforceoption = 1, WINEVENT_LEVEL_INFO = 0, S_OK = 0;
+constexpr HRESULT E_INVALIDARG = -1;
+constexpr int WINEVENT_LEVEL_WARNING = 1;
+constexpr int IID_ICredentialProviderCredential = 1;
+bool SUCCEEDED(HRESULT hr) { return hr >= 0; }
+struct ICredentialProviderCredential {};
 constexpr DWORD CREDENTIAL_PROVIDER_NO_DEFAULT = -1;
 enum EID_CREDENTIAL_PROVIDER_READER_STATE { EIDCPRSConnectingAtStartup, EIDCPRSConnecting, EIDCPRSDisconnected };
 bool GetPolicyValue(int policy) { return policy == AutoLogonOnCardInsert; }
@@ -38,6 +44,7 @@ struct CredentialEvents {
     void CredentialsChanged(int) { onChanged(); }
 };
 struct MessageCredential {
+    HRESULT QueryInterface(int, void**) { return E_INVALIDARG; }
     void SetStatus(int) {}
     void IncreaseSmartCardCount() {}
     void DecreaseSmartCardCount() {}
@@ -46,35 +53,46 @@ struct CContainer {
     std::wstring reader;
     bool IsOnReader(LPCTSTR name) { return reader == name; }
 };
-struct CEIDCredential {
+struct CEIDCredential : ICredentialProviderCredential {
     CContainer container;
     bool hasPin;
+    CEIDCredential(LPCTSTR reader, bool pin) : container{reader}, hasPin(pin) {}
+    void AddRef() {}
+    void Release() {}
+    HRESULT QueryInterface(int, void** out) {
+        *out = static_cast<ICredentialProviderCredential*>(this);
+        return S_OK;
+    }
     CContainer* GetContainer() { return &container; }
     bool HasAutoLogonPin() { return hasPin; }
 };
 struct CredentialList {
-    std::vector<CEIDCredential> credentials;
+    std::vector<std::unique_ptr<CEIDCredential>> storage;
+    std::vector<CEIDCredential*> credentials;
     void Lock() {}
     void Unlock() {}
-    bool ConnectNotification(LPCTSTR reader, LPCTSTR card, USHORT) {
+    bool ConnectNotification(LPCTSTR reader, LPCTSTR card, USHORT, BOOL = FALSE) {
         if (std::wcscmp(card, L"failed") == 0) return false;
-        credentials.push_back({{reader}, std::wcscmp(card, L"no-pin") != 0});
+        storage.push_back(std::make_unique<CEIDCredential>(reader, std::wcscmp(card, L"no-pin") != 0));
+        credentials.push_back(storage.back().get());
         return true;
     }
     void DisconnectNotification(LPCTSTR reader) {
         credentials.erase(std::remove_if(credentials.begin(), credentials.end(),
-            [reader](auto& credential) { return credential.GetContainer()->IsOnReader(reader); }),
+            [reader](auto* credential) { return credential->GetContainer()->IsOnReader(reader); }),
             credentials.end());
     }
     bool HasContainerHolder() { return !credentials.empty(); }
     DWORD ContainerHolderCount() { return credentials.size(); }
     CEIDCredential* GetContainerHolderAt(DWORD index) {
-        return index < credentials.size() ? &credentials[index] : nullptr;
+        return index < credentials.size() ? credentials[index] : nullptr;
     }
 };
 struct CEIDProvider {
     void Callback(EID_CREDENTIAL_PROVIDER_READER_STATE, LPCTSTR, LPCTSTR, USHORT);
     HRESULT GetCredentialCount(DWORD*, DWORD*, BOOL*);
+    HRESULT GetCredentialAt(DWORD, ICredentialProviderCredential**);
+    CEIDCredential* _pAutoLogonCredential = nullptr;
     CredentialList _CredentialList;
     MessageCredential* _pMessageCredential = nullptr;
     CredentialEvents* _pcpe = nullptr;
@@ -104,6 +122,29 @@ void ExpectEnumeration(CEIDProvider& provider, DWORD expectedCount, BOOL expecte
 }
 
 int main() {
+    CEIDProvider exchange;
+    exchange.Callback(EIDCPRSConnecting, L"ICC", L"card", 1);
+    ExpectEnumeration(exchange, 1, true, L"submitted", "original tile is approved");
+    ICredentialProviderCredential* tile = nullptr;
+    if (!SUCCEEDED(exchange.GetCredentialAt(0, &tile)) ||
+        tile != exchange._CredentialList.GetContainerHolderAt(0)) {
+        std::fputs("FAIL stable enumeration must return the approved tile\n", stderr);
+        return 1;
+    }
+    exchange.Callback(EIDCPRSDisconnected, L"ICC", nullptr, 0);
+    exchange.Callback(EIDCPRSConnecting, L"PICC", L"card", 2);
+    if (SUCCEEDED(exchange.GetCredentialAt(0, &tile))) {
+        std::fputs("FAIL stale enumeration must reject the replacement tile\n", stderr);
+        return 1;
+    }
+    ExpectEnumeration(exchange, 1, true, L"submitted", "replacement gets its own decision");
+    if (!SUCCEEDED(exchange.GetCredentialAt(0, &tile)) ||
+        tile != exchange._CredentialList.GetContainerHolderAt(0)) {
+        std::fputs("FAIL fresh enumeration must return the replacement tile\n", stderr);
+        return 1;
+    }
+    ExpectEnumeration(exchange, 1, false, L"not armed", "replacement can submit only once");
+
     CEIDProvider dual;
     dual.Callback(EIDCPRSConnecting, L"ICC", L"card", 1);
     dual.Callback(EIDCPRSConnecting, L"PICC", L"failed", 2);

@@ -19,6 +19,13 @@
 
 #include <ntsecapi.h>
 
+struct EIDCardLocation
+{
+    LPCTSTR ReaderName;
+    USHORT ActivityCount;
+    BOOL TrackActivity;
+};
+
 #define AUTHENTICATIONPACKAGENAME "EIDAuthenticationPackage"
 #define AUTHENTICATIONPACKAGENAMEW L"EIDAuthenticationPackage"
 #define AUTHENTICATIONPACKAGENAMET TEXT("EIDAuthenticationPackage")

@@ -30,6 +30,7 @@
 
 #include "EidCardLibrary.h"
 #include "Tracing.h"
+#include "CertificateUtilities.h"
 
 #define CREDENTIALPROVIDER MS_ENH_RSA_AES_PROV
 #define CREDENTIALKEYLENGTH 256
@@ -848,7 +849,7 @@ BOOL CStoredCredentialManager::RemoveAllStoredCredential()
 	return fReturn;
 }
 
-BOOL CStoredCredentialManager::GetPassword(__in DWORD dwRid, __in PCCERT_CONTEXT pContext, __in PWSTR szPin, __out PWSTR *pszPassword)
+BOOL CStoredCredentialManager::GetPassword(__in DWORD dwRid, __in PCCERT_CONTEXT pContext, __in PWSTR szPin, __out PWSTR *pszPassword, __in_opt const EIDCardLocation* pCard)
 {
 	BOOL fReturn = FALSE, fStatus;
 	PBYTE pChallenge = NULL;
@@ -874,7 +875,7 @@ BOOL CStoredCredentialManager::GetPassword(__in DWORD dwRid, __in PCCERT_CONTEXT
 		}
 		EIDCardLibraryTrace(WINEVENT_LEVEL_VERBOSE,L"GetResponseFromChallenge");
 		EIDImpersonate();
-		fStatus = GetResponseFromChallenge(pChallenge, dwChallengeSize, type, pContext, szPin, &pResponse, &dwResponseSize);
+		fStatus = GetResponseFromChallenge(pChallenge, dwChallengeSize, type, pContext, szPin, &pResponse, &dwResponseSize, pCard);
 		EIDRevertToSelf();
 		if (!fStatus)
 		{
@@ -1003,6 +1004,50 @@ NTSTATUS CompletePrimaryCredential(__in PLSA_UNICODE_STRING AuthenticatingAuthor
 	return STATUS_SUCCESS;	
 }
 
+static BOOL CertificateKeyMatches(HCRYPTPROV hProv, DWORD dwKeySpec, PCCERT_CONTEXT pCertContext)
+{
+	DWORD dwSize = 0;
+	if (!CryptExportPublicKeyInfo(hProv, dwKeySpec, X509_ASN_ENCODING, NULL, &dwSize))
+	{
+		return FALSE;
+	}
+	PCERT_PUBLIC_KEY_INFO pKeyInfo = (PCERT_PUBLIC_KEY_INFO) EIDAlloc(dwSize);
+	if (!pKeyInfo)
+	{
+		SetLastError(ERROR_OUTOFMEMORY);
+		return FALSE;
+	}
+	BOOL fMatches = CryptExportPublicKeyInfo(hProv, dwKeySpec, X509_ASN_ENCODING, pKeyInfo, &dwSize);
+	DWORD dwError = fMatches ? ERROR_SUCCESS : GetLastError();
+	if (fMatches && !CertComparePublicKeyInfo(X509_ASN_ENCODING, pKeyInfo, &pCertContext->pCertInfo->SubjectPublicKeyInfo))
+	{
+		fMatches = FALSE;
+		dwError = NTE_BAD_PUBLIC_KEY;
+	}
+	EIDFree(pKeyInfo);
+	SetLastError(dwError);
+	return fMatches;
+}
+
+static BOOL VerifyCardLocation(HCRYPTPROV hProv, const EIDCardLocation* pCard)
+{
+	if (!pCard)
+	{
+		return TRUE;
+	}
+	if (!pCard->ReaderName || !pCard->ReaderName[0] || !SchContextMatchesReader(hProv, pCard->ReaderName))
+	{
+		SetLastError(NTE_BAD_KEYSET);
+		return FALSE;
+	}
+	if (!SchIsCardInReader(pCard->ReaderName, pCard->ActivityCount, pCard->TrackActivity))
+	{
+		SetLastError(SCARD_E_NO_SMARTCARD);
+		return FALSE;
+	}
+	return TRUE;
+}
+
 // Prove the PIN on the card before anything else uses it (first sign-in with a card): open the private
 // key of THIS certificate (its own container, never a default one), check that the key is the
 // certificate's key, then present the PIN and sign a fixed message once. *pfPinPresented tells whether
@@ -1011,7 +1056,7 @@ NTSTATUS CompletePrimaryCredential(__in PLSA_UNICODE_STRING AuthenticatingAuthor
 // stacks (see MISTAKES.md), the signature does. Any failure before the PIN is presented spends no PIN
 // try. GetLastError() is the card's answer on failure (SCARD_W_WRONG_CHV, SCARD_W_CHV_BLOCKED, ...).
 // Nothing is stored.
-BOOL CStoredCredentialManager::CheckCardPin(__in PCCERT_CONTEXT pCertContext, __in PWSTR Pin, __out PBOOL pfPinPresented)
+BOOL CStoredCredentialManager::CheckCardPin(__in PCCERT_CONTEXT pCertContext, __in PWSTR Pin, __out PBOOL pfPinPresented, __in_opt const EIDCardLocation* pCard)
 {
 	BOOL fReturn = FALSE;
 	HCRYPTPROV hProv = NULL;
@@ -1023,7 +1068,6 @@ BOOL CStoredCredentialManager::CheckCardPin(__in PCCERT_CONTEXT pCertContext, __
 	DWORD dwSize = 0;
 	DWORD dwError = 0;
 	BYTE rgbSignature[1024];
-	PCERT_PUBLIC_KEY_INFO pKeyInfo = NULL;
 	PCRYPT_KEY_PROV_INFO pProvInfo = NULL;
 	static const BYTE rgbMessage[] = "EID first sign-in PIN check v1";
 	EIDCardLibraryTrace(WINEVENT_LEVEL_VERBOSE,L"Enter");
@@ -1068,30 +1112,9 @@ BOOL CStoredCredentialManager::CheckCardPin(__in PCCERT_CONTEXT pCertContext, __
 			}
 			fCallerFreeProv = TRUE;
 		}
-		// the opened key must be the certificate's key (checked before any PIN is presented)
-		dwSize = 0;
-		if (!CryptExportPublicKeyInfo(hProv, dwKeySpec, X509_ASN_ENCODING, NULL, &dwSize))
+		if (!CertificateKeyMatches(hProv, dwKeySpec, pCertContext))
 		{
 			dwError = GetLastError();
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by CryptExportPublicKeyInfo", dwError);
-			__leave;
-		}
-		pKeyInfo = (PCERT_PUBLIC_KEY_INFO) EIDAlloc(dwSize);
-		if (!pKeyInfo)
-		{
-			dwError = ERROR_OUTOFMEMORY;
-			__leave;
-		}
-		if (!CryptExportPublicKeyInfo(hProv, dwKeySpec, X509_ASN_ENCODING, pKeyInfo, &dwSize))
-		{
-			dwError = GetLastError();
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by CryptExportPublicKeyInfo", dwError);
-			__leave;
-		}
-		if (!CertComparePublicKeyInfo(X509_ASN_ENCODING, pKeyInfo, &pCertContext->pCertInfo->SubjectPublicKeyInfo))
-		{
-			dwError = (DWORD) NTE_BAD_PUBLIC_KEY;
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"The card key does not match the certificate");
 			__leave;
 		}
 		dwPinLen = (DWORD) (wcslen(Pin) + sizeof(CHAR));
@@ -1111,6 +1134,11 @@ BOOL CStoredCredentialManager::CheckCardPin(__in PCCERT_CONTEXT pCertContext, __
 		{
 			dwError = GetLastError();
 			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x preparing the PIN check hash", dwError);
+			__leave;
+		}
+		if (!VerifyCardLocation(hProv, pCard))
+		{
+			dwError = GetLastError();
 			__leave;
 		}
 		*pfPinPresented = TRUE;
@@ -1133,8 +1161,6 @@ BOOL CStoredCredentialManager::CheckCardPin(__in PCCERT_CONTEXT pCertContext, __
 	__finally
 	{
 		SecureZeroMemory(rgbSignature, sizeof(rgbSignature));
-		if (pKeyInfo)
-			EIDFree(pKeyInfo);
 		if (pbPin)
 		{
 			SecureZeroMemory(pbPin, dwPinLen);
@@ -1151,31 +1177,30 @@ BOOL CStoredCredentialManager::CheckCardPin(__in PCCERT_CONTEXT pCertContext, __
 	return fReturn;
 }
 
-BOOL CStoredCredentialManager::GetResponseFromChallenge(__in PBYTE pChallenge, __in DWORD dwChallengeSize,__in DWORD dwChallengeType, __in PCCERT_CONTEXT pCertContext, __in PWSTR Pin, __out PBYTE *pSymetricKey, __out DWORD *usSize)
+BOOL CStoredCredentialManager::GetResponseFromChallenge(__in PBYTE pChallenge, __in DWORD dwChallengeSize,__in DWORD dwChallengeType, __in PCCERT_CONTEXT pCertContext, __in PWSTR Pin, __out PBYTE *pSymetricKey, __out DWORD *usSize, __in_opt const EIDCardLocation* pCard)
 {
 	switch(dwChallengeType)
 	{
 	case eidpdtClearText:
-		return GetResponseFromSignatureChallenge(pChallenge,dwChallengeSize,pCertContext,Pin,pSymetricKey,usSize);
+		return GetResponseFromSignatureChallenge(pChallenge,dwChallengeSize,pCertContext,Pin,pSymetricKey,usSize,pCard);
 		break;
 	case eidpdtCrypted:
-		return GetResponseFromCryptedChallenge(pChallenge,dwChallengeSize,pCertContext,Pin,pSymetricKey,usSize);
+		return GetResponseFromCryptedChallenge(pChallenge,dwChallengeSize,pCertContext,Pin,pSymetricKey,usSize,pCard);
 		break;
 	}
 	EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Type not implemented");
 	return FALSE;
 }
-BOOL CStoredCredentialManager::GetResponseFromCryptedChallenge(__in PBYTE pChallenge, __in DWORD dwChallengeSize, __in PCCERT_CONTEXT pCertContext, __in PWSTR Pin, __out PBYTE *pSymetricKey, __out DWORD *usSize)
+BOOL CStoredCredentialManager::GetResponseFromCryptedChallenge(__in PBYTE pChallenge, __in DWORD dwChallengeSize, __in PCCERT_CONTEXT pCertContext, __in PWSTR Pin, __out PBYTE *pSymetricKey, __out DWORD *usSize, __in_opt const EIDCardLocation* pCard)
 {
 	BOOL fReturn = FALSE;
 	// check private key
-	HCRYPTPROV hProv = NULL;
+	HCRYPTPROV hProv = 0;
 	DWORD dwKeySpec;
 	BOOL fCallerFreeProv = FALSE;
-	HCRYPTKEY hCertKey = NULL;
 	LPSTR pbPin = NULL;
 	DWORD dwPinLen = 0;
-	HCRYPTKEY hKey = NULL;
+	HCRYPTKEY hKey = 0;
 	DWORD dwSize;
 	DWORD dwBlockLen = 20000;
 	DWORD dwError = 0;
@@ -1219,12 +1244,19 @@ BOOL CStoredCredentialManager::GetResponseFromCryptedChallenge(__in PBYTE pChall
 			EIDCardLibraryTrace(WINEVENT_LEVEL_VERBOSE,L"PIV fallback");
 			EIDCardLibraryTrace(WINEVENT_LEVEL_VERBOSE, L"Keyspec %S container %s provider %s", (pProvInfo->dwKeySpec == AT_SIGNATURE ?"AT_SIGNATURE":"AT_KEYEXCHANGE"),
 					pProvInfo->pwszContainerName, pProvInfo->pwszProvName);
-			if (!CryptAcquireContext(&hProv, NULL, pProvInfo->pwszProvName, pProvInfo->dwProvType, CRYPT_SILENT))
+			if (!pProvInfo->pwszContainerName || !pProvInfo->pwszContainerName[0]
+				|| !CryptAcquireContext(&hProv, pProvInfo->pwszContainerName, pProvInfo->pwszProvName, pProvInfo->dwProvType, CRYPT_SILENT))
 			{
 				dwError = GetLastError();
 				EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by CryptAcquireContext", GetLastError());
 				__leave;
 			}
+			fCallerFreeProv = TRUE;
+		}
+		if (!CertificateKeyMatches(hProv, dwKeySpec, pCertContext))
+		{
+			dwError = GetLastError();
+			__leave;
 		}
 
 		if (!CryptGetUserKey(hProv, dwKeySpec, &hKey))
@@ -1245,6 +1277,11 @@ BOOL CStoredCredentialManager::GetResponseFromCryptedChallenge(__in PBYTE pChall
 		{
 			dwError = GetLastError();
 			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%08x returned by WideCharToMultiByte", GetLastError());
+			__leave;
+		}
+		if (!VerifyCardLocation(hProv, pCard))
+		{
+			dwError = GetLastError();
 			__leave;
 		}
 		if (!CryptSetProvParam(hProv, (dwKeySpec == AT_KEYEXCHANGE?PP_KEYEXCHANGE_PIN:PP_SIGNATURE_PIN), (PBYTE) pbPin , 0))
@@ -1285,7 +1322,7 @@ BOOL CStoredCredentialManager::GetResponseFromCryptedChallenge(__in PBYTE pChall
 	{
 		if (!fReturn)
 		{
-			if (*pSymetricKey)
+			if (pSymetricKey && *pSymetricKey)
 			{
 				EIDFree(*pSymetricKey );
 				*pSymetricKey = NULL;
@@ -1298,8 +1335,6 @@ BOOL CStoredCredentialManager::GetResponseFromCryptedChallenge(__in PBYTE pChall
 		}
 		if (hKey)
 			CryptDestroyKey(hKey);
-		if (hCertKey)
-			CryptDestroyKey(hCertKey);
 		if (fCallerFreeProv && hProv) 
 			CryptReleaseContext(hProv,0);
 		if (pProvInfo) 
@@ -1310,7 +1345,7 @@ BOOL CStoredCredentialManager::GetResponseFromCryptedChallenge(__in PBYTE pChall
 }
 
 
-BOOL CStoredCredentialManager::GetResponseFromSignatureChallenge(__in PBYTE pbChallenge, __in DWORD dwChallengeSize, __in PCCERT_CONTEXT pCertContext, __in PWSTR szPin, __out PBYTE *ppResponse, __out PDWORD pdwResponseSize)
+BOOL CStoredCredentialManager::GetResponseFromSignatureChallenge(__in PBYTE pbChallenge, __in DWORD dwChallengeSize, __in PCCERT_CONTEXT pCertContext, __in PWSTR szPin, __out PBYTE *ppResponse, __out PDWORD pdwResponseSize, __in_opt const EIDCardLocation* pCard)
 {
 	UNREFERENCED_PARAMETER(dwChallengeSize);
 	BOOL fReturn = FALSE;
@@ -1356,6 +1391,11 @@ BOOL CStoredCredentialManager::GetResponseFromSignatureChallenge(__in PBYTE pbCh
 					pKeyProvInfo->pwszContainerName, pKeyProvInfo->pwszProvName);
 			__leave;
 		}
+		if (!CertificateKeyMatches(hProv, dwKeySpec, pCertContext))
+		{
+			dwError = GetLastError();
+			__leave;
+		}
 		dwPinLen = (DWORD) wcslen(szPin) + 1;
 		pbPin = (LPSTR) EIDAlloc(dwPinLen);
 		if (!pbPin)
@@ -1368,6 +1408,11 @@ BOOL CStoredCredentialManager::GetResponseFromSignatureChallenge(__in PBYTE pbCh
 		{
 			dwError = GetLastError();
 			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Error 0x%x returned by WideCharToMultiByte", GetLastError());
+			__leave;
+		}
+		if (!VerifyCardLocation(hProv, pCard))
+		{
+			dwError = GetLastError();
 			__leave;
 		}
 		if (!CryptSetProvParam(hProv, (dwKeySpec == AT_KEYEXCHANGE?PP_KEYEXCHANGE_PIN:PP_SIGNATURE_PIN), (PBYTE) pbPin , 0))

@@ -799,15 +799,6 @@ extern "C"
 			// impersonate the client to beneficiate from the smart card redirection
 			// if enabled on terminal session
 			
-			// check the PIN if using the base smart card provider to get the remaining pin attempts
-			// put the result in SubStatus
-			Status = CheckPINandGetRemainingAttemptsIfPossible(pSmartCardCspInfo, pPin, SubStatus);
-			if (Status != STATUS_SUCCESS)
-			{
-				EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"CheckPINandGetRemainingAttemptsIfPossible 0x%08X", Status);
-				return Status;
-			}
-
 			pCertContext = GetCertificateFromCspInfo(pSmartCardCspInfo);
 			if (!pCertContext) {
 				EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"Unable to create certificate from logon info");
@@ -853,7 +844,8 @@ extern "C"
 			EIDCardLibraryTrace(WINEVENT_LEVEL_VERBOSE,L"RID = 0x%x", dwRid);
 			PWSTR szPassword = NULL;
 			
-			if (!manager->GetPassword(dwRid,pCertContext, pPin, &szPassword))
+			const EIDCardLocation card = {pSmartCardCspInfo->bBuffer + pSmartCardCspInfo->nReaderNameOffset, 0, FALSE};
+			if (!manager->GetPassword(dwRid,pCertContext, pPin, &szPassword, &card))
 			{
 				DWORD dwError = GetLastError();
 				EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"RetrieveStoredCredential failed 0x%08x", dwError);

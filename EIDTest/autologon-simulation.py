@@ -20,15 +20,63 @@ def retry_code():
     end = factory.index("\tDWORD dwFlags = CRYPT_FIRST;", start)
     utils = (tests.parent / "EIDCardLibrary/CertificateUtilities.cpp").read_text()
     presence_check = function_definition(utils, "SchIsCardInReader")
-    return presence_check + """
-BOOL AcquireForTest() {
+    return function_definition(utils, "SchContextMatchesReader") + "\n" + presence_check + """
+BOOL AcquireForTest(BOOL fTrackInsertion, USHORT ActivityCount) {
     HCRYPTPROV HCryptProv;
     BOOL bStatus;
     wchar_t szMainContainerName[] = L"ICC";
     LPCTSTR szProviderName = L"provider";
     LPCTSTR szReaderName = L"ICC";
-    USHORT ActivityCount = 9;
 """ + factory[start:end] + "    return bStatus;\n}\n"
+
+
+def notifier_code():
+    notifier = (tests.parent / "EIDCardLibrary/CSmartCardNotifier.cpp").read_text()
+    start = notifier.index("\t\t\t\t// pvUserData holds")
+    end = notifier.index("rgscState[dwI].dwCurrentState = rgscState[dwI].dwEventState;", start)
+    return """
+void ObserveReader(SCARD_READERSTATE& sample, BOOL fInitialScan) {
+    SCARD_READERSTATE* rgscState = &sample;
+    const DWORD dwI = 0;
+    const SCARDCONTEXT _hSCardContext = 1;
+    LONG Status;
+""" + notifier[start:end] + "rgscState[dwI].dwCurrentState = rgscState[dwI].dwEventState;\n}\n"
+
+
+def pin_and_container_code():
+    stored = (tests.parent / "EIDCardLibrary/StoredCredentialManagement.cpp").read_text()
+    pin = "\n".join(function_definition(stored, name) for name in (
+        "CertificateKeyMatches", "VerifyCardLocation", "CStoredCredentialManager::GetResponseFromCryptedChallenge",
+    ))
+    start = factory.index("std::basic_string<TCHAR> containerName(szWideContainerName);")
+    end = factory.index("\n\t\t\t{\n\t\t\t\tfor (DWORD", start)
+    validation = (tests.parent / "EIDCardLibrary/CertificateValidation.cpp").read_text()
+    lookup_start = validation.index("\t\tfResult = CryptAcquireContext(")
+    lookup_end = validation.index("\t\tif (!CryptGetUserKey(", lookup_start)
+    legacy = """
+BOOL LegacyLookupForTest() {
+    HCRYPTPROV hProv = 0;
+    DWORD dwError = 0;
+    BOOL fResult = FALSE;
+    LPCTSTR szContainerName = L"native";
+    LPCTSTR szProviderName = L"provider";
+    LPCTSTR szReaderName = L"ICC";
+    do {
+""" + validation[lookup_start:lookup_end] + """
+        return TRUE;
+    } while (false);
+    return FALSE;
+}
+"""
+    return pin + legacy + r"""
+BOOL ReopenForTest() {
+    HCRYPTPROV hProv = 0;
+    BOOL fTrackInsertion = TRUE;
+    LPCTSTR szWideContainerName = L"native";
+    LPCTSTR szMainContainerName = L"\\\\.\\ICC\\";
+    LPCTSTR szReaderName = L"ICC";
+    LPCTSTR szProviderName = L"provider";
+""" + factory[start:end] + " { return TRUE; }\n    return FALSE;\n}\n"
 
 
 def simulate(source, include, code):
@@ -47,9 +95,10 @@ if __name__ == "__main__":
     provider_result = simulate(
         "AutoLogonSimulation.cpp", "autologon-provider.inc",
         function_definition(provider, "CEIDProvider::Callback") + "\n"
-        + function_definition(provider, "CEIDProvider::GetCredentialCount"),
+        + function_definition(provider, "CEIDProvider::GetCredentialCount") + "\n"
+        + function_definition(provider, "CEIDProvider::GetCredentialAt"),
     )
     retry_result = simulate(
-        "AutoLogonRetrySimulation.cpp", "autologon-retry.inc", retry_code(),
+        "AutoLogonRetrySimulation.cpp", "autologon-retry.inc", retry_code() + notifier_code() + pin_and_container_code(),
     )
     raise SystemExit(provider_result or retry_result)
