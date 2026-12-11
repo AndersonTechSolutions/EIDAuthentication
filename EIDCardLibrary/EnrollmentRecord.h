@@ -6,6 +6,7 @@
 
 constexpr size_t EnrollmentRevisionSize = 16;
 constexpr size_t EnrollmentRecordHeaderSize = 32;
+constexpr size_t EnrollmentTransferHeaderSize = 64;
 constexpr size_t EnrollmentRecordMaxBytes = 0xfffe;
 constexpr size_t EnrollmentPinMaxBytes = 128;
 
@@ -17,12 +18,19 @@ struct EnrollmentRecordView
 	const uint8_t* pin;
 	size_t pinSize;
 	bool stale;
+	const uint8_t* transferId;
+	const uint8_t* activationRevision;
 };
 
 inline bool IsEmptyEnrollmentRevision(const uint8_t* revision)
 {
 	const uint8_t empty[EnrollmentRevisionSize] = {};
 	return memcmp(revision, empty, sizeof(empty)) == 0;
+}
+
+inline bool AwaitingEnrollmentActivation(const EnrollmentRecordView& record)
+{
+	return record.transferId && !record.activationRevision;
 }
 
 inline bool IsEnrollmentPin(const uint8_t* pin, size_t size)
@@ -37,11 +45,12 @@ inline bool IsEnrollmentPin(const uint8_t* pin, size_t size)
 	return true;
 }
 
-inline size_t EnrollmentRecordSize(size_t credentialSize, size_t pinSize)
+inline size_t EnrollmentRecordSize(size_t credentialSize, size_t pinSize, bool transferred = false)
 {
 	if (credentialSize > EnrollmentRecordMaxBytes || pinSize > EnrollmentPinMaxBytes)
 		return 0;
-	const size_t size = EnrollmentRecordHeaderSize + credentialSize + (credentialSize % 2) + pinSize;
+	const size_t headerSize = transferred ? EnrollmentTransferHeaderSize : EnrollmentRecordHeaderSize;
+	const size_t size = headerSize + credentialSize + (credentialSize % 2) + pinSize;
 	return size <= EnrollmentRecordMaxBytes ? size : 0;
 }
 
@@ -55,14 +64,34 @@ inline bool ReadEnrollmentRecord(const uint8_t* data, size_t size, EnrollmentRec
 	// even on a 32-bit build. The PIN is stored in UTF-16LE without a terminator.
 	uint32_t header[4];
 	memcpy(header, data, sizeof(header));
+	const bool transferred = header[0] == 3;
 	const uint32_t credentialSize = header[2];
 	const uint32_t pinSize = header[3];
-	if (header[0] != 2 || header[1] > 1 ||
-		EnrollmentRecordSize(credentialSize, pinSize) != size ||
+	if ((!transferred && header[0] != 2) || header[1] > 1 ||
+		EnrollmentRecordSize(credentialSize, pinSize, transferred) != size ||
 		IsEmptyEnrollmentRevision(data + sizeof(header)))
 		return false;
 
-	const size_t credentialEnd = EnrollmentRecordHeaderSize + credentialSize;
+	const uint8_t* transferId = nullptr;
+	const uint8_t* activationRevision = nullptr;
+	const size_t credentialStart = transferred ? EnrollmentTransferHeaderSize : EnrollmentRecordHeaderSize;
+	if (transferred)
+	{
+		transferId = data + EnrollmentRecordHeaderSize;
+		const uint8_t* activation = transferId + EnrollmentRevisionSize;
+		if (!credentialSize || IsEmptyEnrollmentRevision(transferId))
+			return false;
+		if (!IsEmptyEnrollmentRevision(activation))
+		{
+			if (!memcmp(activation, transferId, EnrollmentRevisionSize))
+				return false;
+			activationRevision = activation;
+		}
+		else if (pinSize)
+			return false;
+	}
+
+	const size_t credentialEnd = credentialStart + credentialSize;
 	if ((credentialSize % 2) && data[credentialEnd] != 0)
 		return false;
 	const uint8_t* pin = data + credentialEnd + credentialSize % 2;
@@ -70,21 +99,33 @@ inline bool ReadEnrollmentRecord(const uint8_t* data, size_t size, EnrollmentRec
 		return false;
 
 	record->revision = data + sizeof(header);
-	record->credential = credentialSize ? data + EnrollmentRecordHeaderSize : nullptr;
+	record->credential = credentialSize ? data + credentialStart : nullptr;
 	record->credentialSize = credentialSize;
 	record->pin = pinSize ? pin : nullptr;
 	record->pinSize = pinSize;
 	record->stale = header[1] != 0;
+	record->transferId = transferId;
+	record->activationRevision = activationRevision;
 	return true;
 }
 
 inline void WriteEnrollmentRecord(uint8_t* data, const EnrollmentRecordView& record)
 {
-	const uint32_t header[] = { 2, record.stale ? 1U : 0U,
+	const uint32_t header[] = { record.transferId ? 3U : 2U, record.stale ? 1U : 0U,
 		static_cast<uint32_t>(record.credentialSize), static_cast<uint32_t>(record.pinSize) };
 	memcpy(data, header, sizeof(header));
 	memcpy(data + sizeof(header), record.revision, EnrollmentRevisionSize);
 	uint8_t* payload = data + EnrollmentRecordHeaderSize;
+	if (record.transferId)
+	{
+		memcpy(payload, record.transferId, EnrollmentRevisionSize);
+		payload += EnrollmentRevisionSize;
+		if (record.activationRevision)
+			memcpy(payload, record.activationRevision, EnrollmentRevisionSize);
+		else
+			memset(payload, 0, EnrollmentRevisionSize);
+		payload += EnrollmentRevisionSize;
+	}
 	if (record.credentialSize)
 		memcpy(payload, record.credential, record.credentialSize);
 	if (record.credentialSize % 2)

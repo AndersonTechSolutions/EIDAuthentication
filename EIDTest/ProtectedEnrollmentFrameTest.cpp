@@ -72,6 +72,48 @@ static void TestCommit()
         && ReadU16(request.pin.encoded) == 'P', "commit arguments were decoded incorrectly");
 }
 
+static void TestPinlessTransfer()
+{
+    const Bytes inspect = InspectFrame();
+    Bytes stage = CommitFrame();
+    stage[6] = 3;
+    stage[8] -= 2;
+    stage[14] = 0;
+    stage.resize(stage.size() - 2);
+    Request request{};
+    Expect(ParseRequest(stage.data(), stage.size(), request), "valid PIN-free stage was rejected");
+    Expect(request.revision[15] == 0x32 && request.certSha256[31] == 0x5A
+        && request.credentialSize == 3 && !request.pin.encoded && !request.pin.units,
+        "stage decoded unexpected secret fields");
+
+    Bytes stagedWithPin = CommitFrame();
+    stagedWithPin[6] = 3;
+    Expect(!Decode(stagedWithPin), "stage accepted a PIN");
+    stage.pop_back();
+    Expect(!Decode(stage), "stage accepted a partial credential");
+
+    Bytes activation = inspect;
+    activation[6] = 4;
+    activation[8] += 16 + 32;
+    activation.insert(activation.end(), 16, 0x15);
+    activation.insert(activation.end(), 32, 0x25);
+    Expect(ParseRequest(activation.data(), activation.size(), request), "valid activation query was rejected");
+    Expect(request.revision[15] == 0x15 && request.certSha256[31] == 0x25
+        && !request.credential && !request.pin.encoded, "activation query decoded unexpected secret fields");
+    activation.push_back(0);
+    Expect(!Decode(activation), "activation query accepted trailing data");
+
+    Bytes exportFrame = inspect;
+    exportFrame[6] = 5;
+    exportFrame[8] += 32;
+    exportFrame.insert(exportFrame.end(), 32, 0x35);
+    Expect(ParseRequest(exportFrame.data(), exportFrame.size(), request), "valid crypted-record export was rejected");
+    Expect(!request.revision && request.certSha256[31] == 0x35
+        && !request.credential && !request.pin.encoded, "export query decoded unexpected secret fields");
+    exportFrame[14] = 1;
+    Expect(!Decode(exportFrame), "export accepted a nonzero PIN length");
+}
+
 static void TestMalformedHeaders()
 {
     const Bytes commit = CommitFrame();
@@ -209,6 +251,7 @@ int main()
 {
     TestInspect();
     TestCommit();
+    TestPinlessTransfer();
     TestMalformedHeaders();
     TestExactLength();
     TestSidAndUtf16();

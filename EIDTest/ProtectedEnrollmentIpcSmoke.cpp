@@ -225,6 +225,25 @@ int wmain(int argc, wchar_t** argv)
 
     const std::vector<BYTE> inspect = InspectFrame();
     RunExchange(argv[1], "valid inspect with a synthetic missing account", inspect, NERR_UserNotFound, true);
+    std::vector<BYTE> cryptedExport = inspect;
+    cryptedExport[6] = 5;
+    cryptedExport[8] += 32;
+    cryptedExport.insert(cryptedExport.end(), 32, 0x25);
+    RunExchange(argv[1], "crypted export with a synthetic missing account", cryptedExport, NERR_UserNotFound, true);
+
+    std::vector<BYTE> activation = inspect;
+    activation[6] = 4;
+    activation[8] += 48;
+    activation.insert(activation.end(), 48, 0x25);
+    RunExchange(argv[1], "activation with a synthetic missing account", activation, NERR_UserNotFound, true);
+    std::vector<BYTE> stage = activation;
+    stage[6] = 3;
+    // A type-1 record stands for a cleartext credential. The contents are synthetic.
+    stage[16] = 41;
+    stage[8] += stage[16];
+    stage.insert(stage.end(), 41, 0);
+    stage[stage.size() - 41] = 1;
+    RunExchange(argv[1], "stage refusing a synthetic cleartext record", stage, ERROR_INVALID_DATA, true);
     std::vector<BYTE> truncated = inspect;
     truncated.pop_back();
     RunExchange(argv[1], "truncated request", truncated, ERROR_INVALID_DATA, true);

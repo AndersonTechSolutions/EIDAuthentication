@@ -66,6 +66,7 @@ CEIDCredential::CEIDCredential(CContainer* container):
 	_szPendingPin = NULL;
 	_dwAttemptRid = 0;
 	_fAttemptVersioned = FALSE;
+	_fAttemptNeedsActivation = FALSE;
 	ZeroMemory(_rgbAttemptRevision, sizeof(_rgbAttemptRevision));
 	_dwRid = 0;
 	_eMode = EidTileLogon;
@@ -207,7 +208,7 @@ VOID CEIDCredential::SetMode(__in EID_TILE_MODE eMode)
 	}
 	else if (eMode == EidTileStalePassword)
 	{
-		szMessage = L"Your Windows password changed: type the new one once.";
+		szMessage = L"Type the Windows password for this computer and your card PIN.";
 	}
 	if (szMessage)
 	{
@@ -233,12 +234,13 @@ VOID CEIDCredential::ClearPending()
 	CoTaskMemFree(_szPendingAccount);
 	_szPendingAccount = NULL;
 	_dwAttemptRid = 0;
+	_fAttemptNeedsActivation = FALSE;
 }
 
 BOOL CEIDCredential::CaptureEnrollmentAttempt(DWORD dwRid)
 {
 	_dwAttemptRid = 0;
-	if (!EIDReadEnrollmentMarker(dwRid, _rgbAttemptRevision, &_fAttemptVersioned))
+	if (!EIDReadEnrollmentMarker(dwRid, _rgbAttemptRevision, &_fAttemptVersioned, &_fAttemptNeedsActivation))
 	{
 		return FALSE;
 	}
@@ -258,7 +260,29 @@ BOOL CEIDCredential::MatchesEnrollmentAttempt()
 		&& (!fVersioned || memcmp(rgbRevision, _rgbAttemptRevision, sizeof(rgbRevision)) == 0);
 }
 
-// The logon with the typed password succeeded. Wrap it with the card public key.
+// Called only after a card-verified typed PIN and a successful Windows sign-in.
+BOOL CEIDCredential::ActivatePendingTransfer()
+{
+	if (!_fAttemptNeedsActivation || !_szPendingPin)
+	{
+		return FALSE;
+	}
+	if (!GetPolicyValue(AutoLogonOnCardInsert))
+	{
+		EIDCardLibraryTrace(WINEVENT_LEVEL_INFO, L"Staged enrollment awaits activation: tap sign-in policy is off");
+		return FALSE;
+	}
+	if (!EIDActivateEnrollment(_dwAttemptRid, _rgbAttemptRevision, _szPendingPin))
+	{
+		EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING, L"Staged enrollment activation failed: 0x%08x", GetLastError());
+		return FALSE;
+	}
+	EIDAuditEvent(EVENTLOG_INFORMATION_TYPE, EID_EVENT_PIN_LEARNT,
+		L"Activated staged card enrollment for RID 0x%X after a successful typed-PIN sign-in.", _dwAttemptRid);
+	return TRUE;
+}
+
+// Windows accepted the serialized sign-in. Finish the enrollment under its original lock and revision.
 BOOL CEIDCredential::CompletePending()
 {
 	EnrollmentLock enrollment;
@@ -267,8 +291,13 @@ BOOL CEIDCredential::CompletePending()
 		return FALSE;
 	}
 
-	CStoredCredentialManager* manager = CStoredCredentialManager::Instance();
 	const DWORD dwRid = _dwAttemptRid;
+	if (_eMode == EidTileLogon && _dwRid == dwRid)
+	{
+		return ActivatePendingTransfer();
+	}
+
+	CStoredCredentialManager* manager = CStoredCredentialManager::Instance();
 	if (_eMode == EidTileEnroll)
 	{
 		// The provisional credential must have an empty slot. Card verification
@@ -327,7 +356,14 @@ BOOL CEIDCredential::CompletePending()
 				L"Unable to update the stored Windows password of %s: error 0x%08X.", _szPendingAccount, GetLastError());
 			return FALSE;
 		}
-		EIDSetPasswordStale(dwRid, FALSE);
+		// UpdateCredential advances the local revision while keeping this
+		// transfer ID. Recapture under the same exclusive lock.
+		const BOOL activated = _fAttemptNeedsActivation
+			&& CaptureEnrollmentAttempt(dwRid) && ActivatePendingTransfer();
+		if (!activated)
+		{
+			EIDSetPasswordStale(dwRid, FALSE);
+		}
 		EIDAuditEvent(EVENTLOG_INFORMATION_TYPE, EID_EVENT_PASSWORD_UPDATED,
 			L"Updated the stored Windows password of %s (RID 0x%X) after a password change.", _szPendingAccount, dwRid);
 		return TRUE;
@@ -856,7 +892,7 @@ HRESULT CEIDCredential::GetSerialization(
         }
 
         // auto logon : the PIN field is empty, use the PIN stored for this user (or this computer)
-        if (fAutoLogonAuthorized && (!pwzPin || !pwzPin[0]) && _eMode == EidTileLogon && GetPolicyValue(AutoLogonOnCardInsert)
+        if (fAutoLogonAuthorized && !_fAttemptNeedsActivation && (!pwzPin || !pwzPin[0]) && _eMode == EidTileLogon && GetPolicyValue(AutoLogonOnCardInsert)
             && EIDGetAutoLogonPin(_dwRid, &pwzAutoLogonPin))
         {
             EIDCardLibraryTrace(WINEVENT_LEVEL_INFO,L"Using the auto logon PIN");
@@ -949,7 +985,7 @@ HRESULT CEIDCredential::GetSerialization(
             }
             hr = SHStrDupW(szAccount, &pwzAccount);
             EIDFree(szAccount);
-            if (SUCCEEDED(hr) && _eMode == EidTileStalePassword)
+            if (SUCCEEDED(hr) && _eMode == EidTileStalePassword && !_fAttemptNeedsActivation)
             {
                 hr = SHStrDupW(_rgFieldStrings[SFI_PASSWORD], &pwzPassword);
             }
@@ -1004,12 +1040,18 @@ HRESULT CEIDCredential::GetSerialization(
                     hr = S_OK;
                     __leave;
                 }
-                hr = SHStrDupW(szPassword, &pwzPassword);
+                // For a staged password repair, decryption proved card possession
+                // but only the supplied local password is submitted to Windows.
+                _fPasswordFromCard = _eMode == EidTileLogon;
+                hr = SHStrDupW(_fPasswordFromCard ? szPassword : _rgFieldStrings[SFI_PASSWORD], &pwzPassword);
                 SecureZeroMemory(szPassword, wcslen(szPassword) * sizeof(WCHAR));
                 EIDFree(szPassword);
-                _fPasswordFromCard = TRUE;
-                // the PIN is right : remember it for the auto logon of this user (if enabled)
-                if (!_fAutoLogonPinUsed)
+                if (_fAttemptNeedsActivation)
+                {
+                    if (SUCCEEDED(hr) && _eMode == EidTileLogon)
+                        hr = SHStrDupW(pwzPin, &_szPendingPin);
+                }
+                else if (!_fAutoLogonPinUsed)
                 {
                     EIDLearnUserAutoLogonPin(_dwRid, pwzPin);
                     CaptureEnrollmentAttempt(_dwRid);
@@ -1158,7 +1200,7 @@ HRESULT CEIDCredential::ReportResult(
 {
 	AuditLogonResult(_pContainer, _cpus, _fAutoLogonPinUsed, ntsStatus);
 	EID_TILE_MODE eNewMode = _eMode;
-	if (ntsStatus == STATUS_SUCCESS && _szPendingPassword)
+	if (ntsStatus == STATUS_SUCCESS && (_szPendingPassword || _szPendingPin))
 	{
 		if (CompletePending())
 		{

@@ -279,7 +279,7 @@ BOOL CStoredCredentialManager::GetCertContextFromRid(__in DWORD dwRid, __out PCC
 	return fReturn;
 }
 
-BOOL CStoredCredentialManager::CreateCredential(__in DWORD dwRid, __in PCCERT_CONTEXT pCertContext, __in PWSTR szPassword, __in_opt USHORT usPasswordLen, __in BOOL fEncryptPassword, __in BOOL fCheckPassword)
+BOOL CStoredCredentialManager::CreateCredential(__in DWORD dwRid, __in PCCERT_CONTEXT pCertContext, __in PWSTR szPassword, __in_opt USHORT usPasswordLen, __in BOOL fEncryptPassword, __in BOOL fCheckPassword, BOOL preserveTransfer)
 {
 	BOOL fReturn = FALSE, fStatus;
 	DWORD dwError = 0;
@@ -470,7 +470,7 @@ BOOL CStoredCredentialManager::CreateCredential(__in DWORD dwRid, __in PCCERT_CO
 			memcpy(pbSecret->Data + pbSecret->dwPasswordOffset, szPassword, pbSecret->dwPasswordSize);
 		}
 		// save the data
-		if (!StorePrivateData(dwRid, (PBYTE) pbSecret, usSecretSize))
+		if (!StorePrivateData(dwRid, (PBYTE) pbSecret, usSecretSize, preserveTransfer))
 		{
 			dwError = GetLastError();
 			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"StorePrivateData");
@@ -601,7 +601,7 @@ BOOL CStoredCredentialManager::UpdateCredential(__in DWORD dwRid, __in PWSTR szP
 			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING,L"GetCertContextFromRid 0x%08x",dwError);
 			__leave;
 		}
-		fStatus = CreateCredential(dwRid, pCertContext, szPassword, usPasswordLen, fEncrypt, FALSE);
+		fStatus = CreateCredential(dwRid, pCertContext, szPassword, usPasswordLen, fEncrypt, FALSE, TRUE);
 		if (!fStatus)
 		{
 			dwError = GetLastError();
@@ -2043,9 +2043,9 @@ BOOL CStoredCredentialManager::VerifySignatureChallengeResponse(__in DWORD dwRid
 // LEVEL 3
 ////////////////////////////////////////////////////////////////////////////////
 
-BOOL CStoredCredentialManager::StorePrivateData(__in DWORD dwRid, __in_opt PBYTE pbSecret, __in_opt USHORT usSecretSize)
+BOOL CStoredCredentialManager::StorePrivateData(__in DWORD dwRid, __in_opt PBYTE pbSecret, __in_opt USHORT usSecretSize, BOOL preserveTransfer)
 {
-	const DWORD error = EIDStoreEnrollmentCredential(dwRid, pbSecret, usSecretSize);
+	const DWORD error = EIDStoreEnrollmentCredential(dwRid, pbSecret, usSecretSize, FALSE, preserveTransfer);
 	SetLastError(error);
 	return error == ERROR_SUCCESS;
 }

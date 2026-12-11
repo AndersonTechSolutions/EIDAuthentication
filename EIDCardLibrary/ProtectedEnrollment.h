@@ -9,3 +9,12 @@ BOOL EIDReadEnrollmentRevision(PCWSTR account, PCWSTR expectedSid, BYTE revision
 BOOL EIDCommitProtectedEnrollment(PCWSTR account, PCWSTR expectedSid,
 	const BYTE expectedRevision[16], const BYTE expectedCertSha256[32],
 	const BYTE* credential, DWORD credentialSize, PCWSTR pin, BYTE committedRevision[16]);
+
+BOOL EIDStageProtectedEnrollment(PCWSTR account, PCWSTR expectedSid,
+	const BYTE expectedRevision[16], const BYTE expectedCertSha256[32],
+	const BYTE* credential, DWORD credentialSize, BYTE transferId[16]);
+BOOL EIDReadEnrollmentActivation(PCWSTR account, PCWSTR expectedSid, const BYTE transferId[16],
+	const BYTE expectedCertSha256[32], BYTE activationRevision[16]);
+// Returns only the card-encrypted record. Release it with HeapFree after wiping it.
+BOOL EIDExportCryptedEnrollment(PCWSTR account, PCWSTR expectedSid, const BYTE expectedCertSha256[32],
+	DWORD maxCredentialSize, PBYTE* credential, DWORD* credentialSize);

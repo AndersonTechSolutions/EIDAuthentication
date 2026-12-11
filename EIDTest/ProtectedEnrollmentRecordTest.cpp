@@ -49,7 +49,7 @@ int main()
     const uint8_t nextRevision[16] = { 0x58 };
     EnrollmentRecordView candidate = {
         nullptr, candidateCredential, sizeof(candidateCredential),
-        candidatePin, sizeof(candidatePin), true
+        candidatePin, sizeof(candidatePin), true, nullptr, nullptr
     };
     assert(ReadEnrollmentRecord(record, sizeof(record), &view));
     uint8_t persisted[sizeof(record)];
@@ -94,6 +94,36 @@ int main()
     const EnrollmentRecordView absent = {};
     assert(CompareAndCommitEnrollment(absent, nextRevision, candidate, conflict, persistNew) == conflict);
     assert(CompareAndCommitEnrollment(absent, emptyRevision, candidate, conflict, persistNew) == 0);
+
+    // Version 3 adds the transfer ID and a separate successful activation revision.
+    uint8_t staged[68] = {3, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0};
+    staged[16] = 0x35;
+    staged[32] = 0x35;
+    std::memcpy(staged + 64, candidateCredential, sizeof(candidateCredential));
+    assert(ReadEnrollmentRecord(staged, sizeof(staged), &view));
+    assert(!view.pin && view.pinSize == 0 && view.credentialSize == 3);
+    assert(AwaitingEnrollmentActivation(view));
+    assert(view.transferId[0] == 0x35 && !view.activationRevision);
+    staged[32] = 0;
+    assert(!ReadEnrollmentRecord(staged, sizeof(staged), &view));
+    staged[32] = 0x35;
+    staged[48] = 0x35;
+    assert(!ReadEnrollmentRecord(staged, sizeof(staged), &view));
+
+    const uint8_t stageId[EnrollmentRevisionSize] = { 0x35 };
+    const uint8_t activatedAt[EnrollmentRevisionSize] = { 0x42 };
+    candidate.revision = nextRevision;
+    candidate.transferId = stageId;
+    candidate.activationRevision = activatedAt;
+    const size_t activatedSize = EnrollmentRecordSize(candidate.credentialSize, candidate.pinSize, true);
+    uint8_t activated[72] = {};
+    WriteEnrollmentRecord(activated, candidate);
+    assert(ReadEnrollmentRecord(activated, activatedSize, &view));
+    assert(!AwaitingEnrollmentActivation(view));
+    assert(view.transferId[0] == 0x35 && view.activationRevision[0] == 0x42 && view.revision[0] == 0x58);
+    assert(view.pinSize == sizeof(candidatePin) && view.credentialSize == sizeof(candidateCredential));
+    memset(activated + 48, 0, EnrollmentRevisionSize);
+    assert(!ReadEnrollmentRecord(activated, activatedSize, &view));
 
     const uint8_t sequence[] = { 0x30, 2, 5, 0 };
     assert(IsSingleDerSequence(sequence, sizeof(sequence)));

@@ -175,13 +175,33 @@ namespace
         return !result && status == ERROR_BROKEN_PIPE;
     }
 
+    bool WriteExact(HANDLE pipe, const BYTE* data, DWORD size)
+    {
+        DWORD written = 0;
+        return WriteFile(pipe, data, size, &written, nullptr) && written == size;
+    }
+
     bool WriteResponse(HANDLE pipe, ResponseKind kind, DWORD status, const BYTE* revision = nullptr)
     {
         BYTE message[ResponseSize];
         EncodeResponse(message, kind, status, revision);
-        DWORD written = 0;
-        return WriteFile(pipe, message, sizeof(message), &written, nullptr) && written == sizeof(message);
+        return WriteExact(pipe, message, sizeof(message));
     }
+
+    struct CryptedExport
+    {
+        BYTE* record = nullptr;
+        DWORD size = 0;
+
+        ~CryptedExport()
+        {
+            if (record)
+            {
+                SecureZeroMemory(record, size);
+                HeapFree(GetProcessHeap(), 0, record);
+            }
+        }
+    };
 
     void DecodeString(StringView source, PWSTR target)
     {
@@ -190,7 +210,7 @@ namespace
         target[source.units] = 0;
     }
 
-    DWORD RunRequest(const Request& request, BYTE revision[RevisionSize])
+    DWORD RunRequest(const Request& request, BYTE revision[RevisionSize], CryptedExport& exported)
     {
         WCHAR account[MaxAccountUnits + 1];
         DecodeString(request.account, account);
@@ -201,17 +221,29 @@ namespace
         if (!ConvertSidToStringSidW(sid, &expectedSid))
             return GetLastError();
 
-        BOOL success;
+        BOOL success = FALSE;
         WCHAR pin[MaxPinUnits + 1]{};
-        if (request.operation == Operation::Inspect)
+        switch (request.operation)
         {
+        case Operation::Inspect:
             success = EIDReadEnrollmentRevision(account, expectedSid, revision);
-        }
-        else
-        {
+            break;
+        case Operation::Commit:
             DecodeString(request.pin, pin);
             success = EIDCommitProtectedEnrollment(account, expectedSid, request.revision,
                 request.certSha256, request.credential, request.credentialSize, pin, revision);
+            break;
+        case Operation::Stage:
+            success = EIDStageProtectedEnrollment(account, expectedSid, request.revision,
+                request.certSha256, request.credential, request.credentialSize, revision);
+            break;
+        case Operation::Activation:
+            success = EIDReadEnrollmentActivation(account, expectedSid, request.revision, request.certSha256, revision);
+            break;
+        case Operation::ExportCrypted:
+            success = EIDExportCryptedEnrollment(account, expectedSid, request.certSha256,
+                MaxCredentialSize, &exported.record, &exported.size);
+            break;
         }
         const DWORD status = success ? ERROR_SUCCESS : GetLastError();
         SecureZeroMemory(pin, sizeof(pin));
@@ -219,7 +251,7 @@ namespace
         return !success && status == ERROR_SUCCESS ? ERROR_GEN_FAILURE : status;
     }
 
-    DWORD ReadRequest(HANDLE pipe, BYTE revision[RevisionSize])
+    DWORD ReadRequest(HANDLE pipe, BYTE revision[RevisionSize], CryptedExport& exported)
     {
         BYTE bytes[HeaderSize];
         Header header{};
@@ -241,7 +273,7 @@ namespace
         DWORD status = ERROR_INVALID_DATA;
         if (ReadExact(pipe, frame + HeaderSize, header.bodySize) && ParseRequest(frame, size, request)
             && EndOfRequest(pipe))
-            status = RunRequest(request, revision);
+            status = RunRequest(request, revision, exported);
 
         SecureZeroMemory(frame, size);
         HeapFree(GetProcessHeap(), 0, frame);
@@ -279,7 +311,18 @@ extern "C" VOID CALLBACK ProtectedEnrollmentV1(HWND, HINSTANCE, LPSTR command, i
     }
 
     BYTE revision[RevisionSize]{};
-    const DWORD status = ReadRequest(startup.hStdInput, revision);
-    if (WriteResponse(startup.hStdOutput, ResponseKind::Result, status, revision))
-        FlushFileBuffers(startup.hStdOutput);
+    CryptedExport exported;
+    const DWORD status = ReadRequest(startup.hStdInput, revision, exported);
+    if (!WriteResponse(startup.hStdOutput, ResponseKind::Result, status, revision))
+        return;
+    if (status == ERROR_SUCCESS && exported.record)
+    {
+        BYTE size[4];
+        for (size_t index = 0; index < sizeof(size); ++index)
+            size[index] = static_cast<BYTE>(exported.size >> (index * 8));
+        if (!WriteExact(startup.hStdOutput, size, sizeof(size))
+            || !WriteExact(startup.hStdOutput, exported.record, exported.size))
+            return;
+    }
+    FlushFileBuffers(startup.hStdOutput);
 }

@@ -20,7 +20,10 @@ namespace ProtectedEnrollment
     enum class Operation : uint16_t
     {
         Inspect = 1,
-        Commit = 2
+        Commit = 2,
+        Stage = 3,
+        Activation = 4,
+        ExportCrypted = 5
     };
 
     enum class ResponseKind : uint16_t
@@ -91,10 +94,19 @@ namespace ProtectedEnrollment
                 return false;
             break;
         case Operation::Commit:
-            if (!candidate.pinUnits || !candidate.credentialSize)
+        case Operation::Stage:
+            if (!candidate.credentialSize || ((candidate.operation == Operation::Commit) != (candidate.pinUnits != 0)))
                 return false;
             expectedSize += RevisionSize + DigestSize + candidate.credentialSize
                 + 2 * candidate.pinUnits;
+            break;
+        case Operation::Activation:
+        case Operation::ExportCrypted:
+            if (candidate.pinUnits || candidate.credentialSize)
+                return false;
+            expectedSize += DigestSize;
+            if (candidate.operation == Operation::Activation)
+                expectedSize += RevisionSize;
             break;
         default:
             return false;
@@ -141,13 +153,26 @@ namespace ProtectedEnrollment
         if (!ValidUtf16(candidate.account) || std::memcmp(candidate.sid, sidPrefix, sizeof(sidPrefix)))
             return false;
 
-        if (candidate.operation == Operation::Commit)
+        const uint8_t* fields = candidate.sid + SidSize;
+        if (candidate.operation == Operation::Commit || candidate.operation == Operation::Stage
+            || candidate.operation == Operation::Activation)
         {
-            candidate.revision = candidate.sid + SidSize;
-            candidate.certSha256 = candidate.revision + RevisionSize;
-            candidate.credential = candidate.certSha256 + DigestSize;
+            candidate.revision = fields;
+            fields += RevisionSize;
+        }
+        if (candidate.operation != Operation::Inspect)
+        {
+            candidate.certSha256 = fields;
+            fields += DigestSize;
+        }
+        if (header.credentialSize)
+        {
+            candidate.credential = fields;
             candidate.credentialSize = header.credentialSize;
-            candidate.pin = {candidate.credential + header.credentialSize, header.pinUnits};
+        }
+        if (header.pinUnits)
+        {
+            candidate.pin = {fields + header.credentialSize, header.pinUnits};
             if (!ValidUtf16(candidate.pin))
                 return false;
         }

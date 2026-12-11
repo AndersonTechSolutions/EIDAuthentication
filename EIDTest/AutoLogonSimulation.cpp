@@ -83,6 +83,7 @@ constexpr int CPGSR_RETURN_CREDENTIAL_FINISHED = 3, CPSI_WARNING = 1;
 constexpr NTSTATUS STATUS_SUCCESS = 0, STATUS_WRONG_PASSWORD = -1, STATUS_LOGON_FAILURE = -2;
 constexpr int EVENTLOG_WARNING_TYPE = 1, EVENTLOG_INFORMATION_TYPE = 2;
 constexpr int EID_EVENT_CARD_ENROLLED = 1, EID_EVENT_PASSWORD_UPDATED = 2, EID_EVENT_PIN_FORGOTTEN = 3;
+constexpr int EID_EVENT_PIN_LEARNT = 4;
 constexpr int SFI_PIN = 0, SFI_ACCOUNT = 1, SFI_PASSWORD = 2;
 constexpr int AT_KEYEXCHANGE = 1;
 #define __inout
@@ -119,6 +120,7 @@ struct CEIDCredential : ICredentialProviderCredential {
     DWORD _dwRid = 0;
     DWORD _dwAttemptRid = 0;
     BOOL _fAttemptVersioned = false;
+    BOOL _fAttemptNeedsActivation = false;
     BYTE _rgbAttemptRevision[16] = {};
     BOOL _fAutoLogonPinUsed = false;
     BOOL _fPasswordFromCard = false;
@@ -138,6 +140,7 @@ struct CEIDCredential : ICredentialProviderCredential {
     BOOL CaptureEnrollmentAttempt(DWORD);
     BOOL MatchesEnrollmentAttempt();
     BOOL CompletePending();
+    BOOL ActivatePendingTransfer();
     HRESULT ReportResult(NTSTATUS, NTSTATUS, PWSTR*, CREDENTIAL_PROVIDER_STATUS_ICON*);
     void FormatStatus(NTSTATUS, NTSTATUS, PWSTR*, CREDENTIAL_PROVIDER_STATUS_ICON*) {}
     void AddRef() {}
@@ -205,6 +208,8 @@ struct EnrollmentFixture {
     bool bindingMatches = true;
     bool markerReadable = true;
     DWORD cardError = ERROR_SUCCESS;
+    bool awaitingActivation = false;
+    bool activated = false;
 } enrollment;
 
 DWORD lastError = ERROR_SUCCESS;
@@ -227,9 +232,10 @@ private:
     HANDLE lock;
 };
 
-BOOL EIDReadEnrollmentMarker(DWORD rid, BYTE revision[16], BOOL* versioned) {
+BOOL EIDReadEnrollmentMarker(DWORD rid, BYTE revision[16], BOOL* versioned, BOOL* pending = nullptr) {
     if (rid != 42 || lockDepth == 0 || !enrollment.markerReadable) return false;
     *versioned = enrollment.versioned;
+    if (pending) *pending = enrollment.awaitingActivation;
     std::memset(revision, 0, 16);
     revision[0] = enrollment.revision;
     return true;
@@ -238,6 +244,16 @@ BOOL EIDEnrollmentCertificateMatches(DWORD rid, PCCERT_CONTEXT certificate) {
     if (rid == 42 && certificate && enrollment.hasCredential && enrollment.bindingMatches) return true;
     lastError = enrollment.hasCredential ? ERROR_NOT_FOUND : ERROR_FILE_NOT_FOUND;
     return false;
+}
+BOOL EIDActivateEnrollment(DWORD rid, const BYTE* revision, PCWSTR pin) {
+    if (rid != 42 || !pin || !*pin || lockDepth == 0 || !enrollment.awaitingActivation
+        || revision[0] != enrollment.revision) return false;
+    enrollment.awaitingActivation = false;
+    enrollment.activated = true;
+    enrollment.stale = false;
+    ++enrollment.revision;
+    ++enrollment.writes;
+    return true;
 }
 DWORD GetLastError() { return lastError; }
 void CertFreeCertificateContext(PCCERT_CONTEXT) {}
@@ -276,6 +292,7 @@ BOOL EIDIsPasswordStale(DWORD rid) { return rid == 42 && enrollment.stale; }
 void EIDSetPasswordStale(DWORD rid, BOOL stale) {
     if (rid == 42) {
         enrollment.stale = stale;
+        if (enrollment.versioned) ++enrollment.revision;
         ++enrollment.writes;
     }
 }
@@ -317,6 +334,7 @@ struct CStoredCredentialManager {
     }
     bool UpdateCredential(DWORD rid, PWSTR, int) {
         if (rid != 42 || !enrollment.hasCredential) return false;
+        if (enrollment.versioned) ++enrollment.revision;
         ++enrollment.writes;
         return true;
     }
@@ -473,6 +491,58 @@ void CheckSerializationEnrollment() {
            "typed PIN learning keeps the result associated with the revision this attempt wrote");
 }
 
+void CheckPinlessActivation() {
+    CEIDCredential tile(L"ICC", true);
+    tile._dwRid = 42;
+    CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION data = {};
+    CREDENTIAL_PROVIDER_GET_SERIALIZATION_RESPONSE response;
+    enrollment = {1, true, true, false, 0};
+    enrollment.awaitingActivation = true;
+    const unsigned previousPinReads = pinReads;
+    tile.AuthorizeAutoLogon();
+    tile.GetSerialization(&response, &data, nullptr, nullptr);
+    Expect(response == CPGSR_NO_CREDENTIAL_FINISHED && pinReads == previousPinReads,
+           "the staged enrollment cannot use an automatic or fallback PIN");
+
+    wchar_t typedPin[] = L"fixture typed PIN";
+    tile._rgFieldStrings[SFI_PIN] = typedPin;
+    tile.GetSerialization(&response, &data, nullptr, nullptr);
+    Expect(response == CPGSR_RETURN_CREDENTIAL_FINISHED && enrollment.awaitingActivation && !enrollment.writes,
+           "card decryption alone does not save a PIN or activate a staged enrollment");
+    tile.ReportResult(STATUS_SUCCESS, STATUS_SUCCESS, nullptr, nullptr);
+    Expect(enrollment.activated && !enrollment.awaitingActivation && enrollment.writes == 1,
+           "a successful typed-PIN sign-in activates this enrollment and saves the PIN");
+
+    enrollment = {2, true, true, false, 0};
+    enrollment.awaitingActivation = true;
+    tile.GetSerialization(&response, &data, nullptr, nullptr);
+    ++enrollment.revision;
+    tile.ReportResult(STATUS_SUCCESS, STATUS_SUCCESS, nullptr, nullptr);
+    Expect(enrollment.awaitingActivation && !enrollment.activated && !enrollment.writes,
+           "the result of a previous enrollment cannot activate its replacement");
+
+    tile.GetSerialization(&response, &data, nullptr, nullptr);
+    tile.ReportResult(STATUS_WRONG_PASSWORD, STATUS_SUCCESS, nullptr, nullptr);
+    Expect(enrollment.stale && enrollment.awaitingActivation && !enrollment.activated
+           && tile._eMode == CEIDCredential::EidTileStalePassword,
+           "an incorrect copied Windows password prompts for the destination password");
+
+    wchar_t typedPassword[] = L"fixture destination password";
+    tile._rgFieldStrings[SFI_PASSWORD] = typedPassword;
+    enrollment.cardError = SCARD_W_WRONG_CHV;
+    tile.GetSerialization(&response, &data, nullptr, nullptr);
+    Expect(response == CPGSR_NO_CREDENTIAL_FINISHED && !enrollment.activated,
+           "password repair requires the card to accept the supplied PIN");
+
+    enrollment.cardError = ERROR_SUCCESS;
+    tile.GetSerialization(&response, &data, nullptr, nullptr);
+    Expect(response == CPGSR_RETURN_CREDENTIAL_FINISHED && !enrollment.activated,
+           "verified PIN and typed destination password await the Windows sign-in result");
+    tile.ReportResult(STATUS_SUCCESS, STATUS_SUCCESS, nullptr, nullptr);
+    Expect(enrollment.activated && !enrollment.stale && tile._eMode == CEIDCredential::EidTileLogon,
+           "the successful destination password repair activates the staged enrollment");
+}
+
 void ExpectEnumeration(CEIDProvider& provider, DWORD expectedCount, BOOL expectedSubmit,
                        const wchar_t* reason, const char* test) {
     DWORD count, selected;
@@ -492,6 +562,8 @@ void ExpectEnumeration(CEIDProvider& provider, DWORD expectedCount, BOOL expecte
 
 int main() {
     CheckEnrollmentResults();
+    CheckPinlessActivation();
+    pinReads = 0;
     CEIDProvider exchange;
     exchange.Callback(EIDCPRSConnecting, L"ICC", L"card", 1);
     ExpectEnumeration(exchange, 1, true, L"submitted", "original tile is approved");
