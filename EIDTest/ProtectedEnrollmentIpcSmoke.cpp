@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <lmerr.h>
+#include <ntsecapi.h>
 #include <io.h>
 #include <sddl.h>
 
@@ -11,8 +12,12 @@
 #include <vector>
 
 #include "../EIDCardLibrary/EnrollmentStorage.h"
+#include "../EIDCardLibrary/LsaSecretWrite.h"
+#include "../EIDCardLibrary/SavedPin.h"
+#include "../EIDCardLibrary/SavedPinKey.h"
 
 #pragma comment(lib, "Advapi32.lib")
+#pragma comment(lib, "Ncrypt.lib")
 
 namespace
 {
@@ -26,6 +31,55 @@ namespace
         if (logFile)
             std::fprintf(logFile, "%s (last error %lu)\n", message, GetLastError());
         std::exit(1);
+    }
+
+    void CheckLsaReplacement()
+    {
+        WCHAR nameBuffer[64];
+        swprintf_s(nameBuffer, L"L$_EID_Smoke_%08X", GetCurrentProcessId());
+        const auto nameSize = static_cast<USHORT>(wcslen(nameBuffer) * sizeof(WCHAR));
+        LSA_UNICODE_STRING name{ nameSize, nameSize, nameBuffer };
+        LSA_OBJECT_ATTRIBUTES attributes = {};
+        LSA_HANDLE policy = nullptr;
+        Require(LsaOpenPolicy(nullptr, &attributes, POLICY_CREATE_SECRET, &policy) == 0,
+            "Could not open LSA policy for synthetic secret");
+
+        WCHAR original = L'x', replacement = L'y';
+        LSA_UNICODE_STRING value{ sizeof(WCHAR), sizeof(WCHAR), &original };
+        const NTSTATUS first = LsaStorePrivateData(policy, &name, &value);
+        value.Buffer = &replacement;
+        const NTSTATUS second = ReplaceLsaSecretAndHistory(policy, &name, &value);
+
+        using QuerySecret = NTSTATUS (NTAPI*)(LSA_HANDLE, PLSA_UNICODE_STRING*, LARGE_INTEGER*,
+            PLSA_UNICODE_STRING*, LARGE_INTEGER*);
+        const auto open = LsaSecretExport<OpenLsaSecret>("LsaOpenSecret");
+        const auto query = LsaSecretExport<QuerySecret>("LsaQuerySecret");
+        LSA_HANDLE secret = nullptr;
+        constexpr ACCESS_MASK QueryValue = 2;
+        bool replacedBoth = false;
+        if (open && query && !open(policy, &name, QueryValue, &secret))
+        {
+            PLSA_UNICODE_STRING current = nullptr, previous = nullptr;
+            if (!query(secret, &current, nullptr, &previous, nullptr))
+            {
+                replacedBoth = current && previous && current->Length == sizeof(WCHAR) &&
+                    previous->Length == sizeof(WCHAR) && current->Buffer[0] == replacement &&
+                    previous->Buffer[0] == replacement;
+            }
+            if (current)
+                LsaFreeMemory(current);
+            if (previous)
+                LsaFreeMemory(previous);
+            LsaClose(secret);
+        }
+        const NTSTATUS removed = LsaStorePrivateData(policy, &name, nullptr);
+        LsaClose(policy);
+
+        std::fprintf(logFile, "LSA synthetic secret create, replace, remove: %08lX %08lX %08lX\n",
+            static_cast<unsigned long>(first), static_cast<unsigned long>(second), static_cast<unsigned long>(removed));
+        Require(first == 0 && second == 0 && removed == 0, "Could not replace and remove synthetic secret");
+        Require(replacedBoth, "LSA replacement did not update both current and previous values");
+        std::fprintf(logFile, "LSA replacement updated both synthetic values\n");
     }
 
     std::vector<BYTE> InspectFrame()
@@ -169,6 +223,63 @@ namespace
         return 0;
     }
 
+    const wchar_t PinSmokeKey[] = L"EIDAuthentication Saved PIN smoke";
+
+    void DeletePinSmokeKey()
+    {
+        NCRYPT_PROV_HANDLE provider = 0;
+        NCRYPT_KEY_HANDLE key = 0;
+        if (NCryptOpenStorageProvider(&provider, MS_PLATFORM_CRYPTO_PROVIDER, 0) != ERROR_SUCCESS)
+            return;
+        if (NCryptOpenKey(provider, &key, PinSmokeKey, 0, NCRYPT_MACHINE_KEY_FLAG | NCRYPT_SILENT_FLAG) == ERROR_SUCCESS)
+            NCryptDeleteKey(key, 0);
+        NCryptFreeObject(provider);
+    }
+
+    // The real platform key: a sealed PIN opens only for its account, a corrupted one and
+    // one without a key fail without reading as absent, and a read never creates the key.
+    // Without a usable TPM 2.0 the PIN must stay in legacy form.
+    int CheckPinSeal()
+    {
+        const uint8_t pin[] = { '2', 0, '4', 0, '6', 0, '8', 0 };
+        uint8_t opened[EnrollmentPinTextMaxBytes];
+        size_t size = 0;
+        bool passed = false;
+        DeletePinSmokeKey();
+        {
+            SavedPinKey key(PinSmokeKey);
+            bool usable = false;
+            const uint32_t probe = key.Probe(&usable);
+            std::printf("TPM probe 0x%08X, usable TPM 2.0: %s\n", probe, usable ? "yes" : "no");
+
+            uint8_t keyless[SealedPinSize] = { 0, 0, 1, 0 };
+            const uint32_t keylessError = RevealSavedPin(key, 0x3e9, keyless, sizeof(keyless), opened, &size);
+            std::printf("Opening a sealed PIN before the key exists: 0x%08X\n", keylessError);
+
+            SavedPinField field = {};
+            uint32_t error = probe ? probe : ProtectSavedPin(key, 0x3e9, pin, sizeof(pin), SavedPinForm::None, &field);
+            if (error)
+                std::printf("Saving a PIN failed: 0x%08X\n", error);
+            else if (!usable)
+                passed = !field.sealed && field.size == sizeof(pin) && keylessError && keylessError != SavedPinNotFound;
+            else
+            {
+                passed = keylessError && keylessError != SavedPinNotFound && field.sealed &&
+                    RevealSavedPin(key, 0x3e9, field.bytes, field.size, opened, &size) == 0 &&
+                    size == sizeof(pin) && std::memcmp(opened, pin, size) == 0 &&
+                    RevealSavedPin(key, 0x3ea, field.bytes, field.size, opened, &size) == SavedPinUnreadable;
+                field.bytes[SealedPinHeaderSize + 17] ^= 1;
+                error = RevealSavedPin(key, 0x3e9, field.bytes, field.size, opened, &size);
+                std::printf("Opening a corrupted sealed PIN: 0x%08X\n", error);
+                passed = passed && error && error != SavedPinNotFound;
+            }
+            SecureZeroMemory(opened, sizeof(opened));
+        }
+        DeletePinSmokeKey();
+        std::puts(passed ? "Saved PIN protection smoke passed" : "Saved PIN protection smoke FAILED");
+        return passed ? 0 : 1;
+    }
+
     void RunExchange(LPCWSTR dll, const char* label, const std::vector<BYTE>& frame, DWORD expectedStatus,
         bool protectedAcl, bool rejectRemote = true)
     {
@@ -220,9 +331,12 @@ int wmain(int argc, wchar_t** argv)
 {
     if (argc == 2 && std::wcscmp(argv[1], L"--check-admin-lock") == 0)
         return CheckAdministratorLock();
+    if (argc == 2 && std::wcscmp(argv[1], L"--check-pin-seal") == 0)
+        return CheckPinSeal();
     if (argc != 3 || _wfopen_s(&logFile, argv[2], L"w") != 0)
         return 2;
 
+    CheckLsaReplacement();
     const std::vector<BYTE> inspect = InspectFrame();
     RunExchange(argv[1], "valid inspect with a synthetic missing account", inspect, NERR_UserNotFound, true);
     std::vector<BYTE> truncated = inspect;

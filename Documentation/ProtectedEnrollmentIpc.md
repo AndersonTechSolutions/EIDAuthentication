@@ -74,7 +74,11 @@ invalid. The body length must equal the sum of its fields. The frame limit is
 the resolved local account and the expected certificate digest and revision
 to match storage validation. The zero revision is reserved for an account
 with no existing enrollment. The credential and PIN stay in process memory
-and private pipe buffers during the exchange.
+and private pipe buffers during the exchange. On a computer with a usable TPM
+2.0, the DLL seals the PIN with the TPM before it writes the record, as
+described in [HOW-IT-WORKS.md](HOW-IT-WORKS.md). It refuses to replace a sealed
+PIN with an unprotected one. If a sealed PIN would exceed the record size limit,
+the record points to a local LSA secret containing only its ciphertext.
 
 ## Ready and result records
 

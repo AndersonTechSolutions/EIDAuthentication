@@ -328,6 +328,7 @@ BOOL CEIDCredential::CompletePending()
 			return FALSE;
 		}
 		EIDSetPasswordStale(dwRid, FALSE);
+		EIDProtectEnrollmentPin(dwRid, TRUE);
 		EIDAuditEvent(EVENTLOG_INFORMATION_TYPE, EID_EVENT_PASSWORD_UPDATED,
 			L"Updated the stored Windows password of %s (RID 0x%X) after a password change.", _szPendingAccount, dwRid);
 		return TRUE;
@@ -1163,6 +1164,15 @@ HRESULT CEIDCredential::ReportResult(
 		if (CompletePending())
 		{
 			eNewMode = EidTileLogon;
+		}
+	}
+	else if (ntsStatus == STATUS_SUCCESS && _fPasswordFromCard)
+	{
+		// Migrate a legacy PIN only after Windows accepts the sign-in.
+		EnrollmentLock enrollment;
+		if (enrollment.Status() == ERROR_SUCCESS && _dwAttemptRid == _dwRid && MatchesEnrollmentAttempt())
+		{
+			EIDProtectEnrollmentPin(_dwRid, TRUE);
 		}
 	}
 	else if (ntsStatus != STATUS_SUCCESS && _fPasswordFromCard

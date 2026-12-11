@@ -3,7 +3,8 @@
   Manage the saved tap sign-in PINs of EID Authentication on this computer.
 
 .DESCRIPTION
-  -List          the station PIN and each local account : PIN saved / none, card enrolled (never shows a PIN)
+  -List          the station PIN and each local account : PIN saved / none, card enrolled, and how the saved
+                 PIN is protected (tpm : sealed by the TPM, lsa : LSA secret only). Never shows a PIN.
   -Clear -User   forget the PIN learnt for one account ("*" : every account).
                  The user's next sign-in with card + PIN saves it again; to offboard,
                  unenroll the card as well.
@@ -215,7 +216,7 @@ switch ($PSCmdlet.ParameterSetName) {
             if (-not (Test-Path -LiteralPath $out)) { throw 'No output: is this build older than ListAutoLogonPins?' }
             Get-Content -LiteralPath $out -Encoding UTF8 | ForEach-Object {
                 $f = $_ -split "`t"
-                [pscustomobject]@{ Account = $f[0]; Rid = $f[1]; Pin = $f[2]; Card = $f[3] }
+                [pscustomobject]@{ Account = $f[0]; Rid = $f[1]; Pin = $f[2]; Card = $f[3]; Protection = $f[4] }
             } | Format-Table -AutoSize
         } finally {
             Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -303,10 +304,15 @@ switch ($PSCmdlet.ParameterSetName) {
     }
     'SetStation' {
         $secure = Read-Host 'Station PIN' -AsSecureString
-        $env:EID_AUTOLOGON_PIN = [Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure))
-        try { Start-Process rundll32.exe -ArgumentList "`"$Dll`",SetAutoLogonPin" -Wait -NoNewWindow }
-        finally { Remove-Item env:EID_AUTOLOGON_PIN }
-        Write-Host 'Station PIN set.'
+        $pinBuffer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+        try {
+            $env:EID_AUTOLOGON_PIN = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($pinBuffer)
+            Start-Process rundll32.exe -ArgumentList "`"$Dll`",SetAutoLogonPin" -Wait -NoNewWindow
+        } finally {
+            [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pinBuffer)
+            Remove-Item env:EID_AUTOLOGON_PIN -ErrorAction SilentlyContinue
+        }
+        Write-Host 'Station PIN save requested. Use -Events to check the result.'
     }
     'ClearStation' {
         Start-Process rundll32.exe -ArgumentList "`"$Dll`",ClearAutoLogonPin" -Wait -NoNewWindow
