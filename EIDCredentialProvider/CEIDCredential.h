@@ -175,10 +175,12 @@ class CEIDCredential : public ICredentialProviderCredential
 	// Identity of the enrollment used by the serialization awaiting ReportResult.
 	DWORD _dwAttemptRid;
 	BOOL _fAttemptVersioned;
+	BOOL _fAttemptNeedsActivation;
 	BYTE _rgbAttemptRevision[16];
 	BOOL CaptureEnrollmentAttempt(DWORD dwRid);
 	BOOL MatchesEnrollmentAttempt();
 	BOOL CompletePending();
+	BOOL ActivatePendingTransfer();
 	VOID ClearPending();
 	VOID FormatStatus(__in NTSTATUS ntsStatus, __in NTSTATUS ntsSubstatus, __out_opt PWSTR* ppwszOptionalStatusText, __out_opt CREDENTIAL_PROVIDER_STATUS_ICON* pcpsiOptionalStatusIcon);
 

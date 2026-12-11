@@ -24,12 +24,14 @@ private:
 	DWORD Error;
 };
 
-BOOL EIDReadEnrollmentMarker(DWORD rid, BYTE revision[16], BOOL* versioned);
+BOOL EIDReadEnrollmentMarker(DWORD rid, BYTE revision[16], BOOL* versioned, BOOL* needsActivation = NULL);
 BOOL EIDEnrollmentCertificateMatches(DWORD rid, PCCERT_CONTEXT certificate);
 
 // Internal entry points used by legacy credential, auto-logon and stale-state APIs.
 DWORD EIDLoadEnrollmentCredential(DWORD rid, PBYTE* credential, DWORD* credentialSize);
-DWORD EIDStoreEnrollmentCredential(DWORD rid, const BYTE* credential, DWORD credentialSize, BOOL manualImport = FALSE);
+DWORD EIDStoreEnrollmentCredential(DWORD rid, const BYTE* credential, DWORD credentialSize,
+	BOOL manualImport = FALSE, BOOL preserveTransfer = FALSE);
+BOOL EIDActivateEnrollment(DWORD rid, const BYTE expectedRevision[16], PCWSTR typedPin);
 DWORD EIDLoadEnrollmentPin(DWORD rid, BOOL allowStationPin, PWSTR* pin);
 DWORD EIDStoreEnrollmentPin(DWORD rid, PCWSTR pin);
 DWORD EIDLoadEnrollmentStale(DWORD rid, BOOL* stale);

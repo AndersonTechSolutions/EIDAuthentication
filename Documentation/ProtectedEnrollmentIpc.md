@@ -40,6 +40,14 @@ use a deadline, including while writing the request and waiting for the result.
 The trusted broker holds both client handles open through the ready handshake
 and keeps the reply handle open until it reads a result or ends the exchange.
 
+The station broker verifies the pinned Odoo authority and transfer authorization
+before dispatching a transfer operation. It binds the operation to the
+registered source and destination, local SID, certificate digest, and
+destination key. Source responses are delivered to the broker over the private
+SYSTEM pipe. The broker seals the returned record to the authorized destination
+key before relaying it. Request frames carry local native storage preconditions
+and do not contain the Odoo token.
+
 ## Request frame
 
 Integers are unsigned and little-endian. The frame has a 24-byte header
@@ -49,24 +57,24 @@ followed by precisely the specified body.
 | --- | --- | --- |
 | 0 | 4 | ASCII magic `EIDP` |
 | 4 | 2 | Version `1` |
-| 6 | 2 | Operation `1` inspect or `2` commit |
+| 6 | 2 | Operation `1` inspect, `2` commit, `3` stage, `4` activation, `5` export crypted |
 | 8 | 4 | Body byte length |
 | 12 | 2 | Account length in UTF-16 code units, 1 to 256 |
-| 14 | 2 | PIN length in UTF-16 code units, 0 for inspect and 1 to 64 for commit |
-| 16 | 4 | Credential byte length, 0 for inspect and 1 to 65,374 for commit |
+| 14 | 2 | PIN length in UTF-16 code units, 1 to 64 for commit and 0 otherwise |
+| 16 | 4 | Credential byte length, 1 to 65,374 for commit or stage and 0 otherwise |
 | 20 | 4 | Reserved, zero |
 
-Both operations start the body with the unqualified local account name in
+Every operation starts the body with the unqualified local account name in
 UTF-16LE, then the 28-byte binary Windows account SID. The SID has five
-sub-authorities and the `S-1-5-21` prefix. Inspect ends there. Commit then
-appends these fields in order.
+sub-authorities and the `S-1-5-21` prefix. Inspect ends there. Commit and stage then append these fields in order.
 
 | Bytes | Field |
 | --- | --- |
 | 16 | Expected revision, as returned by an earlier inspect or commit |
 | 32 | Expected SHA-256 digest of the certificate's DER encoding |
 | As declared | Existing EID stored-credential payload |
-| Twice the declared PIN length | UTF-16LE PIN |
+| Twice the declared PIN length | UTF-16LE PIN, commit only |
+| 8 | Unsigned little-endian Unix-seconds expiration, Stage only |
 
 String lengths exclude a terminator. Embedded NULs and malformed UTF-16 are
 invalid. The body length must equal the sum of its fields. The frame limit is
@@ -76,9 +84,38 @@ to match storage validation. The zero revision is reserved for an account
 with no existing enrollment. The credential and PIN stay in process memory
 and private pipe buffers during the exchange.
 
+Stage accepts the same fields as commit with a zero PIN length, followed by an
+8-byte Unix-seconds expiration from the signed authorization. It compares the
+target revision and requires an empty slot. An occupied versioned slot returns
+`ERROR_ALREADY_EXISTS` (183). An occupied legacy slot returns
+`ERROR_NOT_SUPPORTED` (50). A failed revision comparison returns
+`ERROR_REVISION_MISMATCH` (1306). Stage creates a local pending enrollment with
+no saved PIN or station PIN fallback. Its result revision is the transfer ID.
+
+Activation appends a 16-byte transfer ID and 32-byte certificate SHA-256 digest.
+It returns `ERROR_NOT_READY` (21) until the matching pending enrollment has a
+successful Windows sign-in using a physically verified typed PIN. It returns
+`ERROR_REVISION_MISMATCH` for another transfer ID. If Windows rejects the copied
+password, the tile prompts for the destination password and verifies the
+typed PIN with the card before attempting sign-in. After successful sign-in,
+EID records the activation and saves the PIN locally with tap sign-in policy
+enabled. The activation revision differs from the transfer ID and survives
+local password updates for the same enrollment. Replacing or removing the
+credential invalidates it. Upgrade the authentication package and credential provider
+together before staging. The v0.5.0 credential provider cannot read staged
+records written by this version.
+
+ExportCrypted appends a 32-byte certificate SHA-256 digest and an 8-byte
+unsigned little-endian Unix-seconds expiration. It refuses
+cleartext, an unactivated staged donor, a disallowed or mismatched certificate,
+and a known stale source password (`ERROR_PASSWORD_EXPIRED`, 1330). A
+successful reply contains only the certificate, card-wrapped symmetric key,
+and password ciphertext. The source never sends a saved PIN or any plaintext
+password.
+
 ## Ready and result records
 
-Each response is exactly 28 bytes.
+Each response begins with a 28-byte record.
 
 | Offset | Bytes | Field |
 | --- | --- | --- |
@@ -86,11 +123,17 @@ Each response is exactly 28 bytes.
 | 4 | 2 | Version `1` |
 | 6 | 2 | Record type `0` ready or `1` result |
 | 8 | 4 | Windows status, zero for success |
-| 12 | 16 | Current revision on successful inspect, new revision on successful commit, or zero for ready or failure |
+| 12 | 16 | Current revision on inspect, new revision on commit, transfer ID on stage, activation revision on activation, zero on export or failure |
 
 Before authentication succeeds the DLL sends no records. Invalid, truncated,
 oversized, and trailing request data produce an invalid-data result when the
-reply pipe is available. The response contains status and revision only. A
-missing or incomplete result leaves the outcome unknown. Inspect again before
+reply pipe is available. A successful export then appends a 4-byte
+little-endian record length and the exact record. Any other result ends after
+the 28-byte record. A missing or incomplete result leaves the outcome unknown. Inspect again before
 deciding whether to retry a commit. Use the protocol result to determine
 success because the rundll32 process exit code does not carry the result.
+
+Stage and ExportCrypted append an unsigned little-endian 64-bit Unix-seconds
+expiration from the broker-verified Odoo authorization. The native store checks
+it under the enrollment lock immediately before committing or copying the record.
+An elapsed deadline returns `ERROR_TIMEOUT` (1460).

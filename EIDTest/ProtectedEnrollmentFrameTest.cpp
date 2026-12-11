@@ -72,6 +72,79 @@ static void TestCommit()
         && ReadU16(request.pin.encoded) == 'P', "commit arguments were decoded incorrectly");
 }
 
+static void TestPinlessTransfer()
+{
+    const Bytes inspect = InspectFrame();
+    Bytes stage = CommitFrame();
+    stage[6] = 3;
+    stage[8] += 6;
+    stage[14] = 0;
+    stage.resize(stage.size() - 2);
+    stage.insert(stage.end(), {0x21, 0x43, 0x65, 0x87, 1, 0, 0, 0});
+    Expect(!Decode(stage), "stage without its recovery evidence was accepted");
+    const size_t evidenceOffset = stage.size();
+    stage.insert(stage.end(), 32, 0x36);
+    stage.insert(stage.end(), {'{', '}'});
+    stage[8] += 34;
+    Request request{};
+    Expect(ParseRequest(stage.data(), stage.size(), request), "valid PIN-free stage was rejected");
+    Expect(request.revision[15] == 0x32 && request.certSha256[31] == 0x5A
+        && request.credentialSize == 3 && !request.pin.encoded && !request.pin.units
+        && request.expiresAt == 0x187654321ULL && request.evidenceSize == 34
+        && request.evidence[0] == 0x36 && request.evidence[32] == '{',
+        "stage decoded unexpected secret fields");
+
+    Bytes stagedWithPin = CommitFrame();
+    stagedWithPin[6] = 3;
+    Expect(!Decode(stagedWithPin), "stage accepted a PIN");
+    Bytes expired = stage;
+    std::fill(expired.begin() + evidenceOffset - 8, expired.begin() + evidenceOffset, 0);
+    Expect(!Decode(expired), "stage accepted a zero deadline");
+    stage.pop_back();
+    Expect(!Decode(stage), "stage accepted partial recovery evidence");
+
+    Bytes oversized = expired;
+    oversized[evidenceOffset - 8] = 1;
+    oversized.resize(evidenceOffset + 32 + 4097, 'x');
+    const size_t bodySize = oversized.size() - HeaderSize;
+    oversized[8] = static_cast<uint8_t>(bodySize);
+    oversized[9] = static_cast<uint8_t>(bodySize >> 8);
+    Expect(!Decode(oversized), "stage accepted an oversized recovery envelope");
+
+    Bytes recover = inspect;
+    recover[6] = 6;
+    Expect(ParseRequest(recover.data(), recover.size(), request), "valid recovery query was rejected");
+    Expect(request.operation == Operation::Recover && request.sid[8] == 21 && !request.revision &&
+        !request.certSha256 && !request.credential && !request.pin.encoded && !request.evidence,
+        "recovery request accepted more than the account SID");
+    recover[8] += 1;
+    recover.push_back(0);
+    Expect(!Decode(recover), "recovery query accepted trailing data");
+
+    Bytes activation = inspect;
+    activation[6] = 4;
+    activation[8] += 16 + 32;
+    activation.insert(activation.end(), 16, 0x15);
+    activation.insert(activation.end(), 32, 0x25);
+    Expect(ParseRequest(activation.data(), activation.size(), request), "valid activation query was rejected");
+    Expect(request.revision[15] == 0x15 && request.certSha256[31] == 0x25
+        && !request.credential && !request.pin.encoded, "activation query decoded unexpected secret fields");
+    activation.push_back(0);
+    Expect(!Decode(activation), "activation query accepted trailing data");
+
+    Bytes exportFrame = inspect;
+    exportFrame[6] = 5;
+    exportFrame[8] += 40;
+    exportFrame.insert(exportFrame.end(), 32, 0x35);
+    exportFrame.insert(exportFrame.end(), {0x21, 0x43, 0x65, 0x87, 1, 0, 0, 0});
+    Expect(ParseRequest(exportFrame.data(), exportFrame.size(), request), "valid crypted-record export was rejected");
+    Expect(!request.revision && request.certSha256[31] == 0x35
+        && !request.credential && !request.pin.encoded && request.expiresAt == 0x187654321ULL,
+        "export query decoded unexpected fields");
+    exportFrame[14] = 1;
+    Expect(!Decode(exportFrame), "export accepted a nonzero PIN length");
+}
+
 static void TestMalformedHeaders()
 {
     const Bytes commit = CommitFrame();
@@ -209,6 +282,7 @@ int main()
 {
     TestInspect();
     TestCommit();
+    TestPinlessTransfer();
     TestMalformedHeaders();
     TestExactLength();
     TestSidAndUtf16();
