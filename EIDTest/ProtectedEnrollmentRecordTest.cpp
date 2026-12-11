@@ -113,7 +113,9 @@ int main()
     assert(view.transferId[0] == 0x35 && !view.activationRevision);
     const uint8_t stageId[EnrollmentRevisionSize] = { 0x35 };
     assert(EnrollmentTransferStatus(view, stageId) == TransferStatus::Waiting);
-    assert(EnrollmentTransferStatus(view, nextRevision) == TransferStatus::Missing);
+    // Tap policy can stop activation before the employee's first PIN sign-in.
+    assert(EnrollmentTransferStatus(view, stageId, false) == TransferStatus::PolicyDisabled);
+    assert(EnrollmentTransferStatus(view, nextRevision, false) == TransferStatus::Missing);
     assert(EnrollmentTransferStatus(absent, stageId) == TransferStatus::Missing);
 
     // An abandoned stage can be replaced at the inspected revision. An old
@@ -184,7 +186,8 @@ int main()
     EnrollmentRecordView recoverable = pendingCandidate;
     recoverable.evidence = evidence;
     recoverable.evidenceSize = sizeof(evidence);
-    assert(EnrollmentTransferStatus(candidate, stageId, false) == TransferStatus::Waiting);
+    assert(EnrollmentTransferStatus(candidate, stageId, true) == TransferStatus::Waiting);
+    assert(EnrollmentTransferStatus(candidate, stageId, false) == TransferStatus::PolicyDisabled);
     uint8_t snapshot[160] = {};
     unsigned recoveryWrites = 0;
     const auto stageRecovery = [&](EnrollmentRecordView next) -> unsigned

@@ -45,9 +45,11 @@ inline TransferStatus EnrollmentTransferStatus(const EnrollmentRecordView& recor
 {
 	if (!record.transferId || memcmp(record.transferId, transferId, EnrollmentRevisionSize) != 0)
 		return TransferStatus::Missing;
+	if (!tapEnabled)
+		return TransferStatus::PolicyDisabled;
 	if (!record.activationRevision || !record.pinSize || record.stale)
 		return TransferStatus::Waiting;
-	return tapEnabled ? TransferStatus::Active : TransferStatus::PolicyDisabled;
+	return TransferStatus::Active;
 }
 
 inline bool IsEnrollmentPin(const uint8_t* pin, size_t size)
