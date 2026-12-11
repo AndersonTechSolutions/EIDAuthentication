@@ -53,7 +53,7 @@ followed by precisely the specified body.
 | 8 | 4 | Body byte length |
 | 12 | 2 | Account length in UTF-16 code units, 1 to 256 |
 | 14 | 2 | PIN length in UTF-16 code units, 0 for inspect and 1 to 64 for commit |
-| 16 | 4 | Credential byte length, 0 for inspect and 1 to 65,242 for commit |
+| 16 | 4 | Credential byte length, 0 for inspect and 1 to 65,374 for commit |
 | 20 | 4 | Reserved, zero |
 
 Both operations start the body with the unqualified local account name in
@@ -70,15 +70,15 @@ appends these fields in order.
 
 String lengths exclude a terminator. Embedded NULs and malformed UTF-16 are
 invalid. The body length must equal the sum of its fields. The frame limit is
-65,982 bytes including the header. The credential limit leaves room in the
-record for a sealed PIN. Commit requires the expected SID to match
+66,114 bytes including the header. Commit requires the expected SID to match
 the resolved local account and the expected certificate digest and revision
 to match storage validation. The zero revision is reserved for an account
 with no existing enrollment. The credential and PIN stay in process memory
 and private pipe buffers during the exchange. On a computer with a usable TPM
 2.0, the DLL seals the PIN with the TPM before it writes the record, as
 described in [HOW-IT-WORKS.md](HOW-IT-WORKS.md). It refuses to replace a sealed
-PIN with an unprotected one.
+PIN with an unprotected one. If a sealed PIN would exceed the record size limit,
+the record points to a local LSA secret containing only its ciphertext.
 
 ## Ready and result records
 

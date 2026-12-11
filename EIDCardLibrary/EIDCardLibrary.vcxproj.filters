@@ -112,6 +112,9 @@
     <ClInclude Include="ProtectedEnrollment.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="LsaSecretWrite.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="SavedPin.h">
       <Filter>Header Files</Filter>
     </ClInclude>

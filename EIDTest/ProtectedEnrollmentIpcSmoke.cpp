@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "../EIDCardLibrary/EnrollmentStorage.h"
+#include "../EIDCardLibrary/LsaSecretWrite.h"
 #include "../EIDCardLibrary/SavedPin.h"
 #include "../EIDCardLibrary/SavedPinKey.h"
 
@@ -47,20 +48,38 @@ namespace
         LSA_UNICODE_STRING value{ sizeof(WCHAR), sizeof(WCHAR), &original };
         const NTSTATUS first = LsaStorePrivateData(policy, &name, &value);
         value.Buffer = &replacement;
-        const NTSTATUS second = LsaStorePrivateData(policy, &name, &value);
+        const NTSTATUS second = ReplaceLsaSecretAndHistory(policy, &name, &value);
 
-        WCHAR oldValueKey[128];
-        swprintf_s(oldValueKey, L"SECURITY\\Policy\\Secrets\\%ls\\OldVal", nameBuffer);
-        DWORD oldValueSize = 0;
-        const LSTATUS oldValue = RegGetValueW(HKEY_LOCAL_MACHINE, oldValueKey,
-            nullptr, RRF_RT_ANY, nullptr, nullptr, &oldValueSize);
+        using QuerySecret = NTSTATUS (NTAPI*)(LSA_HANDLE, PLSA_UNICODE_STRING*, LARGE_INTEGER*,
+            PLSA_UNICODE_STRING*, LARGE_INTEGER*);
+        const auto open = LsaSecretExport<OpenLsaSecret>("LsaOpenSecret");
+        const auto query = LsaSecretExport<QuerySecret>("LsaQuerySecret");
+        LSA_HANDLE secret = nullptr;
+        constexpr ACCESS_MASK QueryValue = 2;
+        bool replacedBoth = false;
+        if (open && query && !open(policy, &name, QueryValue, &secret))
+        {
+            PLSA_UNICODE_STRING current = nullptr, previous = nullptr;
+            if (!query(secret, &current, nullptr, &previous, nullptr))
+            {
+                replacedBoth = current && previous && current->Length == sizeof(WCHAR) &&
+                    previous->Length == sizeof(WCHAR) && current->Buffer[0] == replacement &&
+                    previous->Buffer[0] == replacement;
+            }
+            if (current)
+                LsaFreeMemory(current);
+            if (previous)
+                LsaFreeMemory(previous);
+            LsaClose(secret);
+        }
         const NTSTATUS removed = LsaStorePrivateData(policy, &name, nullptr);
         LsaClose(policy);
 
+        std::fprintf(logFile, "LSA synthetic secret create, replace, remove: %08lX %08lX %08lX\n",
+            static_cast<unsigned long>(first), static_cast<unsigned long>(second), static_cast<unsigned long>(removed));
         Require(first == 0 && second == 0 && removed == 0, "Could not replace and remove synthetic secret");
-        std::fprintf(logFile, "LSA replacement old value status %ld, size %lu\n", oldValue, oldValueSize);
-        Require(oldValue == ERROR_FILE_NOT_FOUND || (oldValue == ERROR_SUCCESS && oldValueSize == 0),
-            "LSA retained an old value after replacing a private secret");
+        Require(replacedBoth, "LSA replacement did not update both current and previous values");
+        std::fprintf(logFile, "LSA replacement updated both synthetic values\n");
     }
 
     std::vector<BYTE> InspectFrame()

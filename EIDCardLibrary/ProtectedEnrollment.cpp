@@ -14,6 +14,7 @@
 #include "CertificateValidation.h"
 #include "EnrollmentRecord.h"
 #include "EnrollmentStorage.h"
+#include "LsaSecretWrite.h"
 #include "ProtectedEnrollment.h"
 #include "SavedPinKey.h"
 #include "StoredCredentialManagement.h"
@@ -101,7 +102,7 @@ namespace
 		PLSA_UNICODE_STRING Data;
 	};
 
-	DWORD WriteSecret(PCWSTR format, DWORD rid, const BYTE* bytes, DWORD size)
+	DWORD WriteSecret(PCWSTR format, DWORD rid, const BYTE* bytes, DWORD size, bool replaceHistory = false)
 	{
 		if (size > USHRT_MAX)
 			return ERROR_INVALID_DATA;
@@ -117,7 +118,8 @@ namespace
 			return LsaError(status);
 		const USHORT length = static_cast<USHORT>(size);
 		LSA_UNICODE_STRING value = { length, length, reinterpret_cast<PWSTR>(const_cast<PBYTE>(bytes)) };
-		status = LsaStorePrivateData(policy, &name, bytes ? &value : NULL);
+		status = replaceHistory ? ReplaceLsaSecretAndHistory(policy, &name, &value) :
+			LsaStorePrivateData(policy, &name, bytes ? &value : NULL);
 		LsaClose(policy);
 		return status == STATUS_OBJECT_NAME_NOT_FOUND ? ERROR_FILE_NOT_FOUND : LsaError(status);
 	}
@@ -167,8 +169,8 @@ namespace
 		return record->credentialSize ? CheckCredential(record->credential, record->credentialSize) : ERROR_SUCCESS;
 	}
 
-	// Call only while holding the enrollment mutex. The one LSA value is the
-	// commit point, with no separate revision, stale flag, or PIN write.
+	// Call only while holding the enrollment mutex. The record write commits
+	// the revision, stale flag, credential, and the saved PIN or its reference.
 	DWORD WriteRecord(DWORD rid, EnrollmentRecordView record, BYTE* committedRevision = NULL,
 		int replacedReference = -1)
 	{
@@ -185,7 +187,8 @@ namespace
 			record.pinSize = sizeof(reference);
 		}
 		const int storedReference = ReadEnrollmentPinReference(record.pin, record.pinSize);
-		if (!size || (form == SavedPinForm::Invalid && storedReference < 0 && record.pinSize != SealedPinSize))
+		if (!size || (form == SavedPinForm::Invalid && record.pinSize != SealedPinSize &&
+			!IsEnrollmentPinReference(record.pin, record.pinSize)))
 			return ERROR_INVALID_DATA;
 
 		BYTE revision[EnrollmentRevisionSize];
@@ -206,7 +209,8 @@ namespace
 		DWORD error = overflow ?
 			WriteSecret(EnrollmentPinSecrets[storedReference], rid, overflow, SealedPinSize) : ERROR_SUCCESS;
 		if (error == ERROR_SUCCESS)
-			error = WriteSecret(EnrollmentSecret, rid, bytes, static_cast<DWORD>(size));
+			error = WriteSecret(EnrollmentSecret, rid, bytes, static_cast<DWORD>(size),
+				form != SavedPinForm::Legacy);
 		SecureZeroMemory(bytes, size);
 		HeapFree(GetProcessHeap(), 0, bytes);
 
@@ -312,7 +316,8 @@ namespace
 			const int oldReference = ReadEnrollmentPinReference(slot.record.pin, slot.record.pinSize);
 			return WriteRecord(rid, record, NULL, oldReference);
 		}
-		const DWORD error = WriteSecret(slot.secret, slot.scope, pin, static_cast<DWORD>(size));
+		const DWORD error = WriteSecret(slot.secret, slot.scope, pin, static_cast<DWORD>(size),
+			ClassifySavedPin(pin, size) == SavedPinForm::Sealed);
 		return !pin && error == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : error;
 	}
 
@@ -735,7 +740,7 @@ DWORD EIDQueryEnrollmentPin(DWORD rid, BOOL allowStationPin, BOOL* sealed)
 	const DWORD error = FindPinSlot(rid, allowStationPin, &slot);
 	if (error != ERROR_SUCCESS)
 		return error;
-	if (ReadEnrollmentPinReference(slot.record.pin, slot.record.pinSize) >= 0)
+	if (IsEnrollmentPinReference(slot.record.pin, slot.record.pinSize))
 	{
 		*sealed = TRUE;
 		return ClassifySavedPin(slot.pin, slot.pinSize) == SavedPinForm::Sealed ?
@@ -912,7 +917,7 @@ BOOL EIDCommitProtectedEnrollment(PCWSTR account, PCWSTR expectedSid,
 	if (error != ERROR_SUCCESS)
 		return Finish(error);
 	// The size limit does not depend on whether this computer can seal the PIN.
-	if (!EnrollmentRecordSize(credentialSize, EnrollmentPinMaxBytes))
+	if (!EnrollmentRecordSize(credentialSize, EnrollmentPinTextMaxBytes))
 		return Finish(ERROR_INVALID_DATA);
 
 	const BYTE* der = NULL;

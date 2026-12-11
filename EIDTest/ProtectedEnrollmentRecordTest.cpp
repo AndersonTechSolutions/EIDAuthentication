@@ -123,6 +123,10 @@ int main()
     WriteEnrollmentRecord(referenced, large);
     assert(ReadEnrollmentRecord(referenced, sizeof(referenced), &view));
     assert(ReadEnrollmentPinReference(view.pin, view.pinSize) == 1);
+    referenced[EnrollmentRecordHeaderSize + sizeof(candidateCredential)] ^= 1;
+    assert(ReadEnrollmentRecord(referenced, sizeof(referenced), &view));
+    assert(view.credentialSize == sizeof(candidateCredential));
+    assert(ClassifySavedPin(view.pin, view.pinSize) == SavedPinForm::Invalid);
     assert(EnrollmentRecordSize(65242, EnrollmentPinMaxBytes) == EnrollmentRecordMaxBytes);
     assert(!EnrollmentRecordSize(65243, EnrollmentPinMaxBytes));
     assert(!EnrollmentRecordSize(2, EnrollmentPinMaxBytes + 2));

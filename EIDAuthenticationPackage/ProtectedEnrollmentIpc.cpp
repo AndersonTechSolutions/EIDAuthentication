@@ -14,8 +14,8 @@ namespace
     using namespace ProtectedEnrollment;
 
     static_assert(MaxPinUnits * 2 == EnrollmentPinTextMaxBytes, "the frame and storage PIN limits differ");
-    static_assert(EnrollmentRecordHeaderSize + MaxCredentialSize + EnrollmentPinMaxBytes == EnrollmentRecordMaxBytes,
-        "a committed credential must leave room for a sealed PIN");
+    static_assert(EnrollmentRecordHeaderSize + MaxCredentialSize + EnrollmentPinTextMaxBytes == EnrollmentRecordMaxBytes,
+        "a committed credential must leave room for a legacy PIN");
 
     bool Refuse(const char* stage, DWORD status = GetLastError())
     {

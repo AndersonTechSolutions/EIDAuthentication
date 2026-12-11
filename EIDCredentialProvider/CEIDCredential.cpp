@@ -1166,9 +1166,9 @@ HRESULT CEIDCredential::ReportResult(
 			eNewMode = EidTileLogon;
 		}
 	}
-	else if (ntsStatus == STATUS_SUCCESS && _fAutoLogonPinUsed)
+	else if (ntsStatus == STATUS_SUCCESS && _fPasswordFromCard)
 	{
-		// The saved PIN signed in. Seal it in place if it is still in legacy form.
+		// Migrate a legacy PIN only after Windows accepts the sign-in.
 		EnrollmentLock enrollment;
 		if (enrollment.Status() == ERROR_SUCCESS && _dwAttemptRid == _dwRid && MatchesEnrollmentAttempt())
 		{
