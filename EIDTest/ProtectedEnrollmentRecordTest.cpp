@@ -9,6 +9,10 @@ int main()
     // A size that can stage with zero PIN bytes must still leave room for activation.
     assert(EnrollmentRecordSize(65374, 0, true) > 0);
     assert(EnrollmentRecordSize(65374, EnrollmentPinMaxBytes, true) == 0);
+    assert(CanStageEnrollmentCredential(65341));
+    assert(CanStageEnrollmentCredential(65342));
+    assert(!CanStageEnrollmentCredential(65343));
+    assert(!CanStageEnrollmentCredential(65344));
     // Version, stale flag, sizes, revision, credential (odd length), alignment byte, UTF-16 PIN.
     const uint8_t record[] = {
         2, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0,
@@ -107,15 +111,39 @@ int main()
     assert(!view.pin && view.pinSize == 0 && view.credentialSize == 3);
     assert(AwaitingEnrollmentActivation(view));
     assert(view.transferId[0] == 0x35 && !view.activationRevision);
+    const uint8_t stageId[EnrollmentRevisionSize] = { 0x35 };
+    assert(EnrollmentTransferStatus(view, stageId) == TransferStatus::Waiting);
+    assert(EnrollmentTransferStatus(view, nextRevision) == TransferStatus::Missing);
+    assert(EnrollmentTransferStatus(absent, stageId) == TransferStatus::Missing);
+
+    // An abandoned stage can be replaced at the inspected revision. An old
+    // authorization must fail before it gets to the store.
+    const EnrollmentRecordView pendingCandidate = {
+        nullptr, candidateCredential, sizeof(candidateCredential), nullptr, 0, false, nullptr, nullptr
+    };
+    unsigned stageWrites = 0;
+    const auto stageStore = [&](const EnrollmentRecordView& replacement) -> unsigned
+    {
+        assert(replacement.revision[0] == stageId[0] && !replacement.pinSize && !replacement.stale);
+        ++stageWrites;
+        return 0;
+    };
+    const unsigned occupied = 183;
+    EnrollmentRecordView local = {};
+    assert(ReadEnrollmentRecord(record, sizeof(record), &local));
+    assert(CompareAndStageEnrollment(local, local.revision, pendingCandidate, conflict, occupied, stageStore) == occupied);
+    assert(CompareAndStageEnrollment(view, nextRevision, pendingCandidate, conflict, occupied, stageStore) == conflict);
+    assert(CompareAndStageEnrollment(view, view.revision, pendingCandidate, conflict, occupied, stageStore) == 0);
+    assert(stageWrites == 1);
     staged[32] = 0;
     assert(!ReadEnrollmentRecord(staged, sizeof(staged), &view));
     staged[32] = 0x35;
     staged[48] = 0x35;
     assert(!ReadEnrollmentRecord(staged, sizeof(staged), &view));
 
-    const uint8_t stageId[EnrollmentRevisionSize] = { 0x35 };
     const uint8_t activatedAt[EnrollmentRevisionSize] = { 0x42 };
     candidate.revision = nextRevision;
+    candidate.stale = false;
     candidate.transferId = stageId;
     candidate.activationRevision = activatedAt;
     const size_t activatedSize = EnrollmentRecordSize(candidate.credentialSize, candidate.pinSize, true);
@@ -125,6 +153,26 @@ int main()
     assert(!AwaitingEnrollmentActivation(view));
     assert(view.transferId[0] == 0x35 && view.activationRevision[0] == 0x42 && view.revision[0] == 0x58);
     assert(view.pinSize == sizeof(candidatePin) && view.credentialSize == sizeof(candidateCredential));
+    assert(EnrollmentTransferStatus(view, stageId) == TransferStatus::Active);
+    assert(CompareAndStageEnrollment(view, view.revision, pendingCandidate, conflict, occupied, stageStore) == occupied);
+    assert(stageWrites == 1);
+
+    // Clearing a PIN or marking the password stale must not replay old
+    // activation evidence or allow a stage to overwrite the activated record.
+    candidate.pin = nullptr;
+    candidate.pinSize = 0;
+    WriteEnrollmentRecord(activated, candidate);
+    assert(ReadEnrollmentRecord(activated, EnrollmentRecordSize(candidate.credentialSize, 0, true), &view));
+    assert(EnrollmentTransferStatus(view, stageId) == TransferStatus::Waiting);
+    assert(CompareAndStageEnrollment(view, view.revision, pendingCandidate, conflict, occupied, stageStore) == occupied);
+    candidate.pin = candidatePin;
+    candidate.pinSize = sizeof(candidatePin);
+    candidate.stale = true;
+    WriteEnrollmentRecord(activated, candidate);
+    assert(ReadEnrollmentRecord(activated, activatedSize, &view));
+    assert(EnrollmentTransferStatus(view, stageId) == TransferStatus::Waiting);
+    assert(CompareAndStageEnrollment(view, view.revision, pendingCandidate, conflict, occupied, stageStore) == occupied);
+    assert(stageWrites == 1);
     memset(activated + 48, 0, EnrollmentRevisionSize);
     assert(!ReadEnrollmentRecord(activated, activatedSize, &view));
 

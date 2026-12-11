@@ -33,6 +33,16 @@ inline bool AwaitingEnrollmentActivation(const EnrollmentRecordView& record)
 	return record.transferId && !record.activationRevision;
 }
 
+enum class TransferStatus { Missing, Waiting, Active };
+
+inline TransferStatus EnrollmentTransferStatus(const EnrollmentRecordView& record, const uint8_t* transferId)
+{
+	if (!record.transferId || memcmp(record.transferId, transferId, EnrollmentRevisionSize) != 0)
+		return TransferStatus::Missing;
+	return record.activationRevision && record.pinSize && !record.stale ?
+		TransferStatus::Active : TransferStatus::Waiting;
+}
+
 inline bool IsEnrollmentPin(const uint8_t* pin, size_t size)
 {
 	if (size > EnrollmentPinMaxBytes || size % 2 != 0)
@@ -52,6 +62,12 @@ inline size_t EnrollmentRecordSize(size_t credentialSize, size_t pinSize, bool t
 	const size_t headerSize = transferred ? EnrollmentTransferHeaderSize : EnrollmentRecordHeaderSize;
 	const size_t size = headerSize + credentialSize + (credentialSize % 2) + pinSize;
 	return size <= EnrollmentRecordMaxBytes ? size : 0;
+}
+
+inline bool CanStageEnrollmentCredential(size_t credentialSize)
+{
+	// Both copy endpoints must leave room for a maximum-length PIN at activation.
+	return credentialSize && EnrollmentRecordSize(credentialSize, EnrollmentPinMaxBytes, true) != 0;
 }
 
 inline bool ReadEnrollmentRecord(const uint8_t* data, size_t size, EnrollmentRecordView* record)
@@ -146,6 +162,19 @@ Result CompareAndCommitEnrollment(const EnrollmentRecordView& current, const uin
 	candidate.revision = current.revision;
 	candidate.stale = false;
 	return store(candidate);
+}
+
+template<class Result, class Store>
+Result CompareAndStageEnrollment(const EnrollmentRecordView& current, const uint8_t* expectedRevision,
+	EnrollmentRecordView candidate, Result conflict, Result occupied, Store store)
+{
+	return CompareAndCommitEnrollment(current, expectedRevision, candidate, conflict,
+		[&](const EnrollmentRecordView& replacement) -> Result
+		{
+			if (current.credentialSize && !AwaitingEnrollmentActivation(current))
+				return occupied;
+			return store(replacement);
+		});
 }
 
 inline bool IsSingleDerSequence(const uint8_t* bytes, size_t size)

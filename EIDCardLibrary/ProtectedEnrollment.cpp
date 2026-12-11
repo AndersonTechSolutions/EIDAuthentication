@@ -373,14 +373,23 @@ namespace
 		return ERROR_SUCCESS;
 	}
 
+	DWORD MatchCertificateSha256(const BYTE* der, DWORD derSize, const BYTE expectedSha256[32])
+	{
+		BYTE sha256[32];
+		DWORD size = sizeof(sha256);
+		if (!CryptHashCertificate2(BCRYPT_SHA256_ALGORITHM, 0, NULL, der, derSize, sha256, &size) ||
+			size != sizeof(sha256))
+			return ERROR_INVALID_DATA;
+		return memcmp(sha256, expectedSha256, sizeof(sha256)) == 0 ? ERROR_SUCCESS : ERROR_NOT_FOUND;
+	}
+
 	DWORD VerifyCertificate(const BYTE* der, DWORD derSize, const EID_PRIVATE_DATA& header,
 		const BYTE* expectedSha256)
 	{
-		BYTE sha256[32], sha1[CERT_HASH_LENGTH];
-		DWORD sha256Size = sizeof(sha256), sha1Size = sizeof(sha1);
+		BYTE sha1[CERT_HASH_LENGTH];
+		DWORD sha1Size = sizeof(sha1);
 		if (!IsSingleDerSequence(der, derSize) ||
-			(expectedSha256 && (!CryptHashCertificate2(BCRYPT_SHA256_ALGORITHM, 0, NULL, der, derSize, sha256, &sha256Size) ||
-				sha256Size != sizeof(sha256) || memcmp(sha256, expectedSha256, sizeof(sha256)))) ||
+			(expectedSha256 && MatchCertificateSha256(der, derSize, expectedSha256) != ERROR_SUCCESS) ||
 			!CryptHashCertificate(0, CALG_SHA1, 0, der, derSize, sha1, &sha1Size) ||
 			sha1Size != sizeof(sha1) || memcmp(sha1, header.Hash, sizeof(sha1)))
 			return ERROR_INVALID_DATA;
@@ -735,7 +744,7 @@ static BOOL WriteProtectedEnrollment(PCWSTR account, PCWSTR expectedSid,
 	error = MeasurePin(pin, &pinSize);
 	if (error != ERROR_SUCCESS)
 		return Finish(error);
-	if (!EnrollmentRecordSize(credentialSize, pin ? pinSize : EnrollmentPinMaxBytes, !pin))
+	if (pin ? !EnrollmentRecordSize(credentialSize, pinSize) : !CanStageEnrollmentCredential(credentialSize))
 		return Finish(ERROR_INVALID_DATA);
 
 	const BYTE* der = NULL;
@@ -761,31 +770,32 @@ static BOOL WriteProtectedEnrollment(PCWSTR account, PCWSTR expectedSid,
 
 	const EnrollmentRecordView candidate = { NULL, credential, credentialSize,
 		reinterpret_cast<const BYTE*>(pin), pinSize, false, NULL, NULL };
-	error = CompareAndCommitEnrollment(record, expectedRevision, candidate,
-		static_cast<DWORD>(ERROR_REVISION_MISMATCH), [&](const EnrollmentRecordView& replacement) -> DWORD
+	const auto store = [&](const EnrollmentRecordView& replacement) -> DWORD
+	{
+		if (currentStatus == ERROR_FILE_NOT_FOUND)
 		{
-			if (currentStatus == ERROR_FILE_NOT_FOUND)
-			{
-				const DWORD status = EnsureLegacyEmpty(rid);
-				if (status != ERROR_SUCCESS)
-					return status;
-			}
-			if (!pin && record.credentialSize)
-				return ERROR_ALREADY_EXISTS;
-			DWORD status = VerifyCertificate(der, derSize, header, expectedCertSha256);
+			const DWORD status = EnsureLegacyEmpty(rid);
 			if (status != ERROR_SUCCESS)
 				return status;
-			status = VerifyCertificateUnique(rid, der, derSize);
-			if (status != ERROR_SUCCESS)
-				return status;
-			DWORD verifiedRid = 0;
-			status = ResolveLocalAccount(account, expectedSid, &verifiedRid);
-			if (status != ERROR_SUCCESS || verifiedRid != rid)
-				return status == ERROR_SUCCESS ? ERROR_NONE_MAPPED : status;
-			if (!pin && !ProtectedCopyDeadlineIsLive(expiresAt))
-				return ERROR_TIMEOUT;
-			return WriteRecord(rid, replacement, committedRevision, pin ? TransferWrite::Preserve : TransferWrite::Stage);
-		});
+		}
+		DWORD status = VerifyCertificate(der, derSize, header, expectedCertSha256);
+		if (status != ERROR_SUCCESS)
+			return status;
+		status = VerifyCertificateUnique(rid, der, derSize);
+		if (status != ERROR_SUCCESS)
+			return status;
+		DWORD verifiedRid = 0;
+		status = ResolveLocalAccount(account, expectedSid, &verifiedRid);
+		if (status != ERROR_SUCCESS || verifiedRid != rid)
+			return status == ERROR_SUCCESS ? ERROR_NONE_MAPPED : status;
+		if (!pin && !ProtectedCopyDeadlineIsLive(expiresAt))
+			return ERROR_TIMEOUT;
+		return WriteRecord(rid, replacement, committedRevision, pin ? TransferWrite::Preserve : TransferWrite::Stage);
+	};
+	const DWORD conflict = ERROR_REVISION_MISMATCH;
+	error = pin ? CompareAndCommitEnrollment(record, expectedRevision, candidate, conflict, store) :
+		CompareAndStageEnrollment(record, expectedRevision, candidate, conflict,
+			static_cast<DWORD>(ERROR_ALREADY_EXISTS), store);
 	if (error == ERROR_SUCCESS)
 	{
 		EIDAuditEvent(EVENTLOG_INFORMATION_TYPE, EID_EVENT_CARD_ENROLLED,
@@ -862,7 +872,7 @@ BOOL EIDExportCryptedEnrollment(PCWSTR account, PCWSTR expectedSid, const BYTE e
 	// Some legacy records reserve an unused trailing DWORD. Copy only the
 	// validated record fields, without trailing space or any enrollment metadata.
 	const DWORD fieldSize = FIELD_OFFSET(EID_PRIVATE_DATA, Data) + header.dwPasswordOffset + header.dwPasswordSize;
-	if (fieldSize > maxCredentialSize)
+	if (fieldSize > maxCredentialSize || !CanStageEnrollmentCredential(fieldSize))
 		return Finish(ERROR_INVALID_DATA);
 	DWORD verifiedRid = 0;
 	error = ResolveLocalAccount(account, expectedSid, &verifiedRid);
@@ -883,36 +893,48 @@ BOOL EIDExportCryptedEnrollment(PCWSTR account, PCWSTR expectedSid, const BYTE e
 BOOL EIDReadEnrollmentActivation(PCWSTR account, PCWSTR expectedSid, const BYTE transferId[16],
 	const BYTE expectedCertSha256[32], BYTE activationRevision[16])
 {
+	// 1168 is reserved for a conclusive mismatch, not a lower-level API failure.
+	const auto failed = [](DWORD error) -> BOOL
+	{
+		return Finish(error == ERROR_NOT_FOUND ? ERROR_GEN_FAILURE : error);
+	};
+
 	if (!transferId || !expectedCertSha256 || !activationRevision)
 		return Finish(ERROR_INVALID_PARAMETER);
 	DWORD error = EIDCheckLocalSystem();
 	if (error != ERROR_SUCCESS)
-		return Finish(error);
+		return failed(error);
 	EnrollmentLock lock;
 	if (lock.Status() != ERROR_SUCCESS)
-		return Finish(lock.Status());
+		return failed(lock.Status());
 	DWORD rid = 0;
 	error = ResolveLocalAccount(account, expectedSid, &rid);
 	if (error != ERROR_SUCCESS)
-		return Finish(error);
+		return failed(error);
 
 	LsaValue value;
 	EnrollmentRecordView record = {};
 	error = ReadRecord(rid, &value, &record);
+	if (error == ERROR_FILE_NOT_FOUND)
+		return Finish(ERROR_NOT_FOUND);
 	if (error != ERROR_SUCCESS)
-		return Finish(error);
-	if (!record.transferId || memcmp(record.transferId, transferId, EnrollmentRevisionSize) != 0)
-		return Finish(ERROR_REVISION_MISMATCH);
+		return failed(error);
+	const TransferStatus status = EnrollmentTransferStatus(record, transferId);
+	if (status == TransferStatus::Missing)
+		return Finish(ERROR_NOT_FOUND);
 
 	const BYTE* der = NULL;
 	DWORD derSize = 0;
 	EID_PRIVATE_DATA header = {};
 	error = ParseCredential(record.credential, record.credentialSize, true, &der, &derSize, &header);
 	if (error == ERROR_SUCCESS)
-		error = VerifyCertificate(der, derSize, header, expectedCertSha256);
+		error = VerifyCertificate(der, derSize, header, NULL);
+	if (error != ERROR_SUCCESS)
+		return failed(error);
+	error = MatchCertificateSha256(der, derSize, expectedCertSha256);
 	if (error != ERROR_SUCCESS)
 		return Finish(error);
-	if (AwaitingEnrollmentActivation(record))
+	if (status != TransferStatus::Active)
 		return Finish(ERROR_NOT_READY);
 	memcpy(activationRevision, record.activationRevision, EnrollmentRevisionSize);
 	return Finish(ERROR_SUCCESS);
