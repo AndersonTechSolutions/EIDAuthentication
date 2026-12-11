@@ -177,10 +177,10 @@ static Bytes LargeCommit(uint16_t accountUnits, uint16_t pinUnits, uint32_t cred
 
 static void TestFieldLimits()
 {
-    Expect(Decode(LargeCommit(256, 64, 65374)), "maximum frame was rejected");
+    Expect(Decode(LargeCommit(256, 64, 65242)), "maximum frame was rejected");
     Expect(!Decode(LargeCommit(257, 1, 1)), "oversized account was accepted");
     Expect(!Decode(LargeCommit(1, 65, 1)), "oversized PIN was accepted");
-    Expect(!Decode(LargeCommit(1, 1, 65375)), "oversized credential was accepted");
+    Expect(!Decode(LargeCommit(1, 1, 65243)), "oversized credential was accepted");
 }
 
 static void TestResponse()

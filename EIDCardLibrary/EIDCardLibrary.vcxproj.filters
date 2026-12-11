@@ -41,6 +41,9 @@
     <ClCompile Include="ProtectedEnrollment.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="SavedPinKey.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="GPO.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -107,6 +110,12 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="ProtectedEnrollment.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="SavedPin.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="SavedPinKey.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="GPO.h">

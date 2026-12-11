@@ -19,6 +19,8 @@ jobs:
           "$RUNNER_TEMP/enrollment-frame-test"
           g++ -std=c++11 -Wall -Wextra -Werror -pedantic EIDTest/ProtectedEnrollmentRecordTest.cpp -o "$RUNNER_TEMP/enrollment-record-test"
           "$RUNNER_TEMP/enrollment-record-test"
+          g++ -std=c++11 -Wall -Wextra -Werror -pedantic EIDTest/SavedPinTest.cpp -o "$RUNNER_TEMP/saved-pin-test"
+          "$RUNNER_TEMP/saved-pin-test"
       - name: Test legacy transfer refusals
         run: pwsh -NoProfile -File EIDTest/Test-LegacyCardTransfer.ps1 -Tool Tools/eid-autologon-pin.ps1
 
@@ -66,12 +68,17 @@ jobs:
           if not defined EID_VS_INSTALL exit /b 1
           call "%EID_VS_INSTALL%\Common7\Tools\VsDevCmd.bat" -arch=amd64
           if errorlevel 1 exit /b 1
-          cl.exe /nologo /W4 /EHsc /std:c++14 /Fe:"%RUNNER_TEMP%\ProtectedEnrollmentIpcSmoke.exe" /Fo:"%RUNNER_TEMP%\\" EIDTest\ProtectedEnrollmentIpcSmoke.cpp EIDCardLibrary\EnrollmentLock.cpp
+          cl.exe /nologo /W4 /EHsc /std:c++14 /Fe:"%RUNNER_TEMP%\ProtectedEnrollmentIpcSmoke.exe" /Fo:"%RUNNER_TEMP%\\" EIDTest\ProtectedEnrollmentIpcSmoke.cpp EIDCardLibrary\EnrollmentLock.cpp EIDCardLibrary\SavedPinKey.cpp
 
       - name: Smoke test the SYSTEM-only enrollment IPC
         run: |
           & .\EIDTest\RunProtectedEnrollmentIpcSmoke.ps1 -Executable "$env:RUNNER_TEMP\ProtectedEnrollmentIpcSmoke.exe" -Dll x64\Release\EIDAuthenticationPackage.dll
           & "$env:RUNNER_TEMP\ProtectedEnrollmentIpcSmoke.exe" --check-admin-lock
+
+      - name: Smoke test saved PIN protection with the platform key
+        run: |
+          & "$env:RUNNER_TEMP\ProtectedEnrollmentIpcSmoke.exe" --check-pin-seal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
       - name: Create nsis installer
         uses: joncloud/makensis-action@v5.0

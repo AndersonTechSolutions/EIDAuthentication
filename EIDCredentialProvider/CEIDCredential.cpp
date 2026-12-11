@@ -1165,6 +1165,15 @@ HRESULT CEIDCredential::ReportResult(
 			eNewMode = EidTileLogon;
 		}
 	}
+	else if (ntsStatus == STATUS_SUCCESS && _fAutoLogonPinUsed)
+	{
+		// The saved PIN signed in. Seal it in place if it is still in legacy form.
+		EnrollmentLock enrollment;
+		if (enrollment.Status() == ERROR_SUCCESS && _dwAttemptRid == _dwRid && MatchesEnrollmentAttempt())
+		{
+			EIDProtectEnrollmentPin(_dwRid, TRUE);
+		}
+	}
 	else if (ntsStatus != STATUS_SUCCESS && _fPasswordFromCard
 		&& (ntsStatus == STATUS_WRONG_PASSWORD || (ntsStatus == STATUS_LOGON_FAILURE && ntsSubstatus == STATUS_WRONG_PASSWORD)))
 	{

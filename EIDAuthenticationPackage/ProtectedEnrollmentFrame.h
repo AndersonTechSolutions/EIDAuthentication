@@ -12,7 +12,8 @@ namespace ProtectedEnrollment
     constexpr size_t DigestSize = 32;
     constexpr size_t MaxAccountUnits = 256;
     constexpr size_t MaxPinUnits = 64;
-    constexpr size_t MaxCredentialSize = 65374;
+    // The committed record must leave room for a sealed PIN.
+    constexpr size_t MaxCredentialSize = 65242;
     constexpr size_t MaxFrameSize = HeaderSize + 2 * MaxAccountUnits + SidSize
         + RevisionSize + DigestSize + MaxCredentialSize + 2 * MaxPinUnits;
     constexpr size_t ResponseSize = 28;

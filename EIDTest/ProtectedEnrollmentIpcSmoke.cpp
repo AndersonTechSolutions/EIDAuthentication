@@ -11,8 +11,11 @@
 #include <vector>
 
 #include "../EIDCardLibrary/EnrollmentStorage.h"
+#include "../EIDCardLibrary/SavedPin.h"
+#include "../EIDCardLibrary/SavedPinKey.h"
 
 #pragma comment(lib, "Advapi32.lib")
+#pragma comment(lib, "Ncrypt.lib")
 
 namespace
 {
@@ -169,6 +172,63 @@ namespace
         return 0;
     }
 
+    const wchar_t PinSmokeKey[] = L"EIDAuthentication Saved PIN smoke";
+
+    void DeletePinSmokeKey()
+    {
+        NCRYPT_PROV_HANDLE provider = 0;
+        NCRYPT_KEY_HANDLE key = 0;
+        if (NCryptOpenStorageProvider(&provider, MS_PLATFORM_CRYPTO_PROVIDER, 0) != ERROR_SUCCESS)
+            return;
+        if (NCryptOpenKey(provider, &key, PinSmokeKey, 0, NCRYPT_MACHINE_KEY_FLAG | NCRYPT_SILENT_FLAG) == ERROR_SUCCESS)
+            NCryptDeleteKey(key, 0);
+        NCryptFreeObject(provider);
+    }
+
+    // The real platform key: a sealed PIN opens only for its account, a corrupted one and
+    // one without a key fail without reading as absent, and a read never creates the key.
+    // Without a usable TPM 2.0 the PIN must stay in legacy form.
+    int CheckPinSeal()
+    {
+        const uint8_t pin[] = { '2', 0, '4', 0, '6', 0, '8', 0 };
+        uint8_t opened[EnrollmentPinTextMaxBytes];
+        size_t size = 0;
+        bool passed = false;
+        DeletePinSmokeKey();
+        {
+            SavedPinKey key(PinSmokeKey);
+            bool usable = false;
+            const uint32_t probe = key.Probe(&usable);
+            std::printf("TPM probe 0x%08X, usable TPM 2.0: %s\n", probe, usable ? "yes" : "no");
+
+            uint8_t keyless[SealedPinSize] = { 0, 0, 1, 0 };
+            const uint32_t keylessError = RevealSavedPin(key, 0x3e9, keyless, sizeof(keyless), opened, &size);
+            std::printf("Opening a sealed PIN before the key exists: 0x%08X\n", keylessError);
+
+            SavedPinField field = {};
+            uint32_t error = probe ? probe : ProtectSavedPin(key, 0x3e9, pin, sizeof(pin), SavedPinForm::None, &field);
+            if (error)
+                std::printf("Saving a PIN failed: 0x%08X\n", error);
+            else if (!usable)
+                passed = !field.sealed && field.size == sizeof(pin) && keylessError && keylessError != SavedPinNotFound;
+            else
+            {
+                passed = keylessError && keylessError != SavedPinNotFound && field.sealed &&
+                    RevealSavedPin(key, 0x3e9, field.bytes, field.size, opened, &size) == 0 &&
+                    size == sizeof(pin) && std::memcmp(opened, pin, size) == 0 &&
+                    RevealSavedPin(key, 0x3ea, field.bytes, field.size, opened, &size) == SavedPinUnreadable;
+                field.bytes[SealedPinHeaderSize + 17] ^= 1;
+                error = RevealSavedPin(key, 0x3e9, field.bytes, field.size, opened, &size);
+                std::printf("Opening a corrupted sealed PIN: 0x%08X\n", error);
+                passed = passed && error && error != SavedPinNotFound;
+            }
+            SecureZeroMemory(opened, sizeof(opened));
+        }
+        DeletePinSmokeKey();
+        std::puts(passed ? "Saved PIN protection smoke passed" : "Saved PIN protection smoke FAILED");
+        return passed ? 0 : 1;
+    }
+
     void RunExchange(LPCWSTR dll, const char* label, const std::vector<BYTE>& frame, DWORD expectedStatus,
         bool protectedAcl, bool rejectRemote = true)
     {
@@ -220,6 +280,8 @@ int wmain(int argc, wchar_t** argv)
 {
     if (argc == 2 && std::wcscmp(argv[1], L"--check-admin-lock") == 0)
         return CheckAdministratorLock();
+    if (argc == 2 && std::wcscmp(argv[1], L"--check-pin-seal") == 0)
+        return CheckPinSeal();
     if (argc != 3 || _wfopen_s(&logFile, argv[2], L"w") != 0)
         return 2;
 

@@ -15,7 +15,9 @@
 #include "EnrollmentRecord.h"
 #include "EnrollmentStorage.h"
 #include "ProtectedEnrollment.h"
+#include "SavedPinKey.h"
 #include "StoredCredentialManagement.h"
+#include "Tracing.h"
 
 #pragma comment(lib, "Advapi32.lib")
 #pragma comment(lib, "Bcrypt.lib")
@@ -29,6 +31,8 @@ namespace
 	const WCHAR LegacyPinSecret[] = L"L$_EID_AutoLogonPin_%08X";
 	const WCHAR LegacyStationPinSecret[] = L"L$_EID_AutoLogonPin";
 	const WCHAR LegacyStaleKey[] = L"SOFTWARE\\EIDAuthentication\\StalePassword";
+	const WCHAR SettingsKey[] = L"SOFTWARE\\EIDAuthentication";
+	const WCHAR LsaOnlyWarnedValue[] = L"SavedPinLsaOnlyWarned";
 
 	BOOL Finish(DWORD error)
 	{
@@ -113,6 +117,10 @@ namespace
 		const USHORT length = static_cast<USHORT>(size);
 		LSA_UNICODE_STRING value = { length, length, reinterpret_cast<PWSTR>(const_cast<PBYTE>(bytes)) };
 		status = LsaStorePrivateData(policy, &name, bytes ? &value : NULL);
+		// LSA keeps the previous value of a secret. Store the value again so that copy
+		// no longer holds what was replaced, such as a legacy PIN.
+		if (status == STATUS_SUCCESS && bytes && LsaStorePrivateData(policy, &name, &value) != STATUS_SUCCESS)
+			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING, L"Unable to replace the previous value of %s", key);
 		LsaClose(policy);
 		return status == STATUS_OBJECT_NAME_NOT_FOUND ? ERROR_FILE_NOT_FOUND : LsaError(status);
 	}
@@ -167,7 +175,7 @@ namespace
 	DWORD WriteRecord(DWORD rid, EnrollmentRecordView record, BYTE* committedRevision = NULL)
 	{
 		const size_t size = EnrollmentRecordSize(record.credentialSize, record.pinSize);
-		if (!size || !IsEnrollmentPin(record.pin, record.pinSize))
+		if (!size || ClassifySavedPin(record.pin, record.pinSize) == SavedPinForm::Invalid)
 			return ERROR_INVALID_DATA;
 
 		BYTE revision[EnrollmentRevisionSize];
@@ -214,18 +222,139 @@ namespace
 		return CheckCredential(*credential, *credentialSize);
 	}
 
-	DWORD CopyPin(const BYTE* bytes, size_t size, PWSTR* pin)
+	// Where a saved PIN lives: the versioned record, the legacy secret of the account, or
+	// the station secret. The scope sealed with the PIN is the RID, 0 for the station.
+	struct PinSlot
 	{
-		if (!size)
-			return ERROR_FILE_NOT_FOUND;
-		if (!IsEnrollmentPin(bytes, size))
-			return ERROR_INVALID_DATA;
-		*pin = static_cast<PWSTR>(EIDAlloc(static_cast<DWORD>(size + sizeof(WCHAR))));
-		if (!*pin)
-			return ERROR_OUTOFMEMORY;
-		memcpy(*pin, bytes, size);
-		(*pin)[size / sizeof(WCHAR)] = L'\0';
-		return ERROR_SUCCESS;
+		LsaValue recordValue, accountValue, stationValue;
+		EnrollmentRecordView record = {};
+		PCWSTR secret = NULL;
+		DWORD scope = 0;
+		const BYTE* pin = NULL;
+		size_t pinSize = 0;
+	};
+
+	DWORD ReadPinSecret(PCWSTR secret, DWORD scope, LsaValue* value, PinSlot* slot)
+	{
+		slot->secret = secret;
+		slot->scope = scope;
+		const DWORD error = value->Read(secret, scope);
+		if (error == ERROR_SUCCESS)
+		{
+			slot->pin = value->Bytes();
+			slot->pinSize = value->Size();
+		}
+		return error;
+	}
+
+	// The slot a saved PIN is read from. A versioned record or a present legacy secret
+	// ends the search, so a PIN that can't be opened never falls back to another one.
+	DWORD FindPinSlot(DWORD rid, BOOL allowStationPin, PinSlot* slot)
+	{
+		DWORD error;
+		if (rid)
+		{
+			error = ReadRecord(rid, &slot->recordValue, &slot->record);
+			if (error == ERROR_SUCCESS)
+			{
+				slot->scope = rid;
+				slot->pin = slot->record.pin;
+				slot->pinSize = slot->record.pinSize;
+			}
+			if (error != ERROR_FILE_NOT_FOUND)
+				return error;
+			error = ReadPinSecret(LegacyPinSecret, rid, &slot->accountValue, slot);
+			if (error != ERROR_FILE_NOT_FOUND || !allowStationPin)
+				return error == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : error;
+		}
+		error = ReadPinSecret(LegacyStationPinSecret, 0, &slot->stationValue, slot);
+		return error == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : error;
+	}
+
+	// Call only while holding the enrollment mutex. A NULL pin clears the slot.
+	DWORD WritePinSlot(DWORD rid, const PinSlot& slot, const BYTE* pin, size_t size)
+	{
+		if (!slot.secret)
+		{
+			EnrollmentRecordView record = slot.record;
+			record.pin = pin;
+			record.pinSize = size;
+			return WriteRecord(rid, record);
+		}
+		const DWORD error = WriteSecret(slot.secret, slot.scope, pin, static_cast<DWORD>(size));
+		return !pin && error == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : error;
+	}
+
+	void FormatPinOwner(DWORD scope, WCHAR (&owner)[32])
+	{
+		if (scope)
+			swprintf_s(owner, ARRAYSIZE(owner), L"account RID 0x%X", scope);
+		else
+			wcscpy_s(owner, ARRAYSIZE(owner), L"the station");
+	}
+
+	DWORD RevealPin(const PinSlot& slot, PWSTR* pin)
+	{
+		BYTE text[EnrollmentPinTextMaxBytes];
+		size_t size = 0;
+		SavedPinKey key;
+		DWORD error = RevealSavedPin(key, slot.scope, slot.pin, slot.pinSize, text, &size);
+		if (error == ERROR_SUCCESS)
+		{
+			*pin = static_cast<PWSTR>(EIDAlloc(static_cast<DWORD>(size + sizeof(WCHAR))));
+			if (*pin)
+			{
+				memcpy(*pin, text, size);
+				(*pin)[size / sizeof(WCHAR)] = L'\0';
+			}
+			else
+				error = ERROR_OUTOFMEMORY;
+		}
+		else if (ClassifySavedPin(slot.pin, slot.pinSize) == SavedPinForm::Sealed)
+		{
+			WCHAR owner[32];
+			FormatPinOwner(slot.scope, owner);
+			EIDAuditEvent(EVENTLOG_WARNING_TYPE, EID_EVENT_PIN_PROTECTION,
+				L"The TPM did not open the saved tap sign-in PIN of %s (error 0x%08X). The PIN must be typed. The next sign-in with it saves it again.",
+				owner, error);
+		}
+		SecureZeroMemory(text, sizeof(text));
+		return error;
+	}
+
+	void ReportSealFailure(DWORD scope, DWORD error)
+	{
+		WCHAR owner[32];
+		FormatPinOwner(scope, owner);
+		if (error == SavedPinTpmMissing)
+			EIDAuditEvent(EVENTLOG_WARNING_TYPE, EID_EVENT_PIN_PROTECTION,
+				L"Did not save the tap sign-in PIN of %s: its saved PIN is sealed by a TPM this computer no longer reports. Clear the saved PIN to store one without the TPM.",
+				owner);
+		else
+			EIDAuditEvent(EVENTLOG_WARNING_TYPE, EID_EVENT_PIN_PROTECTION,
+				L"Did not seal the tap sign-in PIN of %s with the TPM (error 0x%08X).", owner, error);
+	}
+
+	DWORD SealPin(DWORD scope, const BYTE* pin, size_t size, SavedPinForm current, SavedPinField* field)
+	{
+		SavedPinKey key;
+		const DWORD error = ProtectSavedPin(key, scope, pin, size, current, field);
+		if (error != ERROR_SUCCESS)
+			ReportSealFailure(scope, error);
+		return error;
+	}
+
+	// Call while holding the enrollment mutex, after storing a PIN in legacy form.
+	void WarnLsaOnlyOnce()
+	{
+		DWORD warned = 0, size = sizeof(warned);
+		if (RegGetValueW(HKEY_LOCAL_MACHINE, SettingsKey, LsaOnlyWarnedValue, RRF_RT_REG_DWORD,
+			NULL, &warned, &size) == ERROR_SUCCESS && warned)
+			return;
+		EIDAuditEvent(EVENTLOG_WARNING_TYPE, EID_EVENT_PIN_PROTECTION,
+			L"This computer has no usable TPM 2.0, so saved tap sign-in PINs are protected by LSA secrets only. An offline copy of the disk exposes them unless the disk is encrypted. This warning is logged once.");
+		warned = 1;
+		RegSetKeyValueW(HKEY_LOCAL_MACHINE, SettingsKey, LsaOnlyWarnedValue, REG_DWORD, &warned, sizeof(warned));
 	}
 
 	DWORD MeasurePin(PCWSTR pin, DWORD* size)
@@ -233,7 +362,7 @@ namespace
 		*size = 0;
 		if (!pin)
 			return ERROR_SUCCESS;
-		const size_t maximum = EnrollmentPinMaxBytes / sizeof(WCHAR);
+		const size_t maximum = EnrollmentPinTextMaxBytes / sizeof(WCHAR);
 		size_t length = 0;
 		while (length <= maximum && pin[length])
 			++length;
@@ -559,25 +688,34 @@ DWORD EIDLoadEnrollmentPin(DWORD rid, BOOL allowStationPin, PWSTR* pin)
 	EnrollmentLock lock;
 	if (lock.Status() != ERROR_SUCCESS)
 		return lock.Status();
-	if (rid)
+	PinSlot slot;
+	const DWORD error = FindPinSlot(rid, allowStationPin, &slot);
+	return error == ERROR_SUCCESS ? RevealPin(slot, pin) : error;
+}
+
+DWORD EIDQueryEnrollmentPin(DWORD rid, BOOL allowStationPin, BOOL* sealed)
+{
+	*sealed = FALSE;
+	EnrollmentLock lock;
+	if (lock.Status() != ERROR_SUCCESS)
+		return lock.Status();
+	PinSlot slot;
+	const DWORD error = FindPinSlot(rid, allowStationPin, &slot);
+	if (error != ERROR_SUCCESS)
+		return error;
+	switch (ClassifySavedPin(slot.pin, slot.pinSize))
 	{
-		LsaValue value;
-		EnrollmentRecordView record = {};
-		DWORD error = ReadRecord(rid, &value, &record);
-		if (error == ERROR_SUCCESS)
-			return CopyPin(record.pin, record.pinSize, pin);
-		if (error != ERROR_FILE_NOT_FOUND)
-			return error;
-		LsaValue legacy;
-		error = legacy.Read(LegacyPinSecret, rid);
-		if (error == ERROR_SUCCESS)
-			return CopyPin(legacy.Bytes(), legacy.Size(), pin);
-		if (error != ERROR_FILE_NOT_FOUND || !allowStationPin)
-			return error;
+	case SavedPinForm::None:
+		return ERROR_FILE_NOT_FOUND;
+	case SavedPinForm::Invalid:
+		return ERROR_INVALID_DATA;
+	case SavedPinForm::Sealed:
+		*sealed = TRUE;
+		return ERROR_SUCCESS;
+	case SavedPinForm::Legacy:
+		break;
 	}
-	LsaValue station;
-	const DWORD error = station.Read(LegacyStationPinSecret, 0);
-	return error == ERROR_SUCCESS ? CopyPin(station.Bytes(), station.Size(), pin) : error;
+	return ERROR_SUCCESS;
 }
 
 DWORD EIDStoreEnrollmentPin(DWORD rid, PCWSTR pin)
@@ -589,25 +727,64 @@ DWORD EIDStoreEnrollmentPin(DWORD rid, PCWSTR pin)
 	EnrollmentLock lock;
 	if (lock.Status() != ERROR_SUCCESS)
 		return lock.Status();
-	const BYTE* bytes = reinterpret_cast<const BYTE*>(pin);
-	if (rid)
+	PinSlot slot;
+	error = FindPinSlot(rid, FALSE, &slot);
+	if (!pin)
 	{
-		LsaValue value;
-		EnrollmentRecordView record = {};
-		error = ReadRecord(rid, &value, &record);
-		if (error == ERROR_SUCCESS)
-		{
-			if (record.pinSize == size && (!size || memcmp(record.pin, bytes, size) == 0))
-				return ERROR_SUCCESS;
-			record.pin = bytes;
-			record.pinSize = size;
-			return WriteRecord(rid, record);
-		}
-		if (error != ERROR_FILE_NOT_FOUND)
-			return error;
+		// A legacy secret is deleted even when it can't be read.
+		if (slot.secret)
+			return WritePinSlot(rid, slot, NULL, 0);
+		return error != ERROR_SUCCESS || !slot.pinSize ? error : WritePinSlot(rid, slot, NULL, 0);
 	}
-	error = WriteSecret(rid ? LegacyPinSecret : LegacyStationPinSecret, rid, bytes, size);
-	return !pin && error == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : error;
+	if (error != ERROR_SUCCESS)
+		return error;
+
+	SavedPinField field = {};
+	error = SealPin(slot.scope, reinterpret_cast<const BYTE*>(pin), size,
+		ClassifySavedPin(slot.pin, slot.pinSize), &field);
+	if (error != ERROR_SUCCESS)
+		return error;
+	// Without a usable TPM an unchanged legacy PIN needs no write.
+	if (!field.sealed && slot.pinSize == field.size && memcmp(slot.pin, field.bytes, field.size) == 0)
+		return ERROR_SUCCESS;
+	error = WritePinSlot(rid, slot, field.bytes, field.size);
+	if (error == ERROR_SUCCESS && !field.sealed)
+		WarnLsaOnlyOnce();
+	return error;
+}
+
+DWORD EIDProtectEnrollmentPin(DWORD rid, BOOL allowStationPin)
+{
+	EnrollmentLock lock;
+	if (lock.Status() != ERROR_SUCCESS)
+		return lock.Status();
+	PinSlot slot;
+	DWORD error = FindPinSlot(rid, allowStationPin, &slot);
+	if (error != ERROR_SUCCESS)
+		return error;
+	SavedPinField field = {};
+	SavedPinKey key;
+	error = SealLegacyPin(key, slot.scope, slot.pin, slot.pinSize, &field);
+	if (error != ERROR_SUCCESS)
+	{
+		ReportSealFailure(slot.scope, error);
+		return error;
+	}
+	if (!field.sealed)
+	{
+		if (ClassifySavedPin(slot.pin, slot.pinSize) == SavedPinForm::Legacy)
+			WarnLsaOnlyOnce();
+		return ERROR_SUCCESS;
+	}
+	error = WritePinSlot(rid, slot, field.bytes, field.size);
+	if (error == ERROR_SUCCESS)
+	{
+		WCHAR owner[32];
+		FormatPinOwner(slot.scope, owner);
+		EIDAuditEvent(EVENTLOG_INFORMATION_TYPE, EID_EVENT_PIN_PROTECTION,
+			L"Sealed the saved tap sign-in PIN of %s with the TPM.", owner);
+	}
+	return error;
 }
 
 DWORD EIDLoadEnrollmentStale(DWORD rid, BOOL* stale)
@@ -696,7 +873,8 @@ BOOL EIDCommitProtectedEnrollment(PCWSTR account, PCWSTR expectedSid,
 	error = MeasurePin(pin, &pinSize);
 	if (error != ERROR_SUCCESS)
 		return Finish(error);
-	if (!EnrollmentRecordSize(credentialSize, pinSize))
+	// The size limit does not depend on whether this computer can seal the PIN.
+	if (!EnrollmentRecordSize(credentialSize, EnrollmentPinMaxBytes))
 		return Finish(ERROR_INVALID_DATA);
 
 	const BYTE* der = NULL;
@@ -722,6 +900,7 @@ BOOL EIDCommitProtectedEnrollment(PCWSTR account, PCWSTR expectedSid,
 
 	const EnrollmentRecordView candidate = { NULL, credential, credentialSize,
 		reinterpret_cast<const BYTE*>(pin), pinSize, false };
+	bool sealed = false;
 	error = CompareAndCommitEnrollment(record, expectedRevision, candidate,
 		static_cast<DWORD>(ERROR_REVISION_MISMATCH), [&](const EnrollmentRecordView& replacement) -> DWORD
 		{
@@ -741,12 +920,24 @@ BOOL EIDCommitProtectedEnrollment(PCWSTR account, PCWSTR expectedSid,
 			status = ResolveLocalAccount(account, expectedSid, &verifiedRid);
 			if (status != ERROR_SUCCESS || verifiedRid != rid)
 				return status == ERROR_SUCCESS ? ERROR_NONE_MAPPED : status;
-			return WriteRecord(rid, replacement, committedRevision);
+			SavedPinField field = {};
+			status = SealPin(rid, replacement.pin, replacement.pinSize,
+				ClassifySavedPin(record.pin, record.pinSize), &field);
+			if (status != ERROR_SUCCESS)
+				return status;
+			EnrollmentRecordView stored = replacement;
+			stored.pin = field.bytes;
+			stored.pinSize = field.size;
+			sealed = field.sealed;
+			return WriteRecord(rid, stored, committedRevision);
 		});
 	if (error == ERROR_SUCCESS)
 	{
+		if (!sealed)
+			WarnLsaOnlyOnce();
 		EIDAuditEvent(EVENTLOG_INFORMATION_TYPE, EID_EVENT_CARD_ENROLLED,
-			L"Imported protected card enrollment and saved PIN for local account %s (RID 0x%X).", account, rid);
+			L"Imported protected card enrollment and saved PIN for local account %s (RID 0x%X, PIN %s).",
+			account, rid, sealed ? L"sealed by the TPM" : L"in LSA only");
 	}
 	return Finish(error);
 }

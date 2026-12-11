@@ -3,7 +3,8 @@
   Manage the saved tap sign-in PINs of EID Authentication on this computer.
 
 .DESCRIPTION
-  -List          the station PIN and each local account : PIN saved / none, card enrolled (never shows a PIN)
+  -List          the station PIN and each local account : PIN saved / none, card enrolled, and how the saved
+                 PIN is protected (tpm : sealed by the TPM, lsa : LSA secret only). Never shows a PIN.
   -Clear -User   forget the PIN learnt for one account ("*" : every account).
                  The user's next sign-in with card + PIN saves it again; to offboard,
                  unenroll the card as well.
@@ -215,7 +216,7 @@ switch ($PSCmdlet.ParameterSetName) {
             if (-not (Test-Path -LiteralPath $out)) { throw 'No output: is this build older than ListAutoLogonPins?' }
             Get-Content -LiteralPath $out -Encoding UTF8 | ForEach-Object {
                 $f = $_ -split "`t"
-                [pscustomobject]@{ Account = $f[0]; Rid = $f[1]; Pin = $f[2]; Card = $f[3] }
+                [pscustomobject]@{ Account = $f[0]; Rid = $f[1]; Pin = $f[2]; Card = $f[3]; Protection = $f[4] }
             } | Format-Table -AutoSize
         } finally {
             Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue

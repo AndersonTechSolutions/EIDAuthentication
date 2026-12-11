@@ -95,6 +95,22 @@ int main()
     assert(CompareAndCommitEnrollment(absent, nextRevision, candidate, conflict, persistNew) == conflict);
     assert(CompareAndCommitEnrollment(absent, emptyRevision, candidate, conflict, persistNew) == 0);
 
+    // The PIN field also holds a sealed PIN. The largest credential leaves room for one.
+    uint8_t sealedRecord[EnrollmentRecordHeaderSize + 2 + SealedPinSize] = { 2, 0, 0, 0, 0, 0, 0, 0, 2 };
+    sealedRecord[12] = static_cast<uint8_t>(SealedPinSize);
+    sealedRecord[13] = static_cast<uint8_t>(SealedPinSize >> 8);
+    sealedRecord[16] = 0x44;
+    std::memcpy(sealedRecord + EnrollmentRecordHeaderSize, candidateCredential, sizeof(candidateCredential));
+    const uint8_t sealedHeader[] = { 0, 0, 1, 0 };
+    std::memcpy(sealedRecord + EnrollmentRecordHeaderSize + 2, sealedHeader, sizeof(sealedHeader));
+    assert(ReadEnrollmentRecord(sealedRecord, sizeof(sealedRecord), &view));
+    assert(view.pinSize == SealedPinSize && ClassifySavedPin(view.pin, view.pinSize) == SavedPinForm::Sealed);
+    sealedRecord[EnrollmentRecordHeaderSize + 4] = 2;
+    assert(!ReadEnrollmentRecord(sealedRecord, sizeof(sealedRecord), &view) && !view.pin);
+    assert(EnrollmentRecordSize(65242, EnrollmentPinMaxBytes) == EnrollmentRecordMaxBytes);
+    assert(!EnrollmentRecordSize(65243, EnrollmentPinMaxBytes));
+    assert(!EnrollmentRecordSize(2, EnrollmentPinMaxBytes + 2));
+
     const uint8_t sequence[] = { 0x30, 2, 5, 0 };
     assert(IsSingleDerSequence(sequence, sizeof(sequence)));
     assert(!IsSingleDerSequence(sequence, sizeof(sequence) - 1));

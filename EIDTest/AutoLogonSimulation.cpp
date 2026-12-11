@@ -285,6 +285,16 @@ void EIDLearnUserAutoLogonPin(DWORD rid, const wchar_t*) {
         if (enrollment.versioned) ++enrollment.revision;
     }
 }
+unsigned savedPinSeals = 0;
+bool savedPinSealedUnderLock = false;
+DWORD EIDProtectEnrollmentPin(DWORD rid, BOOL allowStationPin) {
+    if (rid == 42 && allowStationPin) {
+        ++savedPinSeals;
+        savedPinSealedUnderLock = lockDepth > 0;
+        if (enrollment.versioned) ++enrollment.revision;
+    }
+    return ERROR_SUCCESS;
+}
 bool savedPinForgottenUnderLock = false;
 BOOL EIDForgetUserAutoLogonPin(DWORD rid) {
     savedPinForgottenUnderLock = rid == 42 && lockDepth > 0;
@@ -454,6 +464,19 @@ void CheckSerializationEnrollment() {
     Expect(response == CPGSR_RETURN_CREDENTIAL_FINISHED && pinReads == previousPinReads + 1 &&
                savedPinReadUnderLock && passwordCheckedUnderLock && lockDepth == 0,
            "the current saved PIN is used under the enrollment lock and submits with the lock released");
+
+    tile.ReportResult(STATUS_SUCCESS, STATUS_SUCCESS, nullptr, nullptr);
+    Expect(savedPinSeals == 1 && savedPinSealedUnderLock && lockDepth == 0,
+           "a successful tap sign-in seals its saved PIN under the attempt's enrollment lock");
+    tile.AuthorizeAutoLogon();
+    tile.GetSerialization(&response, &data, nullptr, nullptr);
+    ++enrollment.revision;
+    tile.ReportResult(STATUS_SUCCESS, STATUS_SUCCESS, nullptr, nullptr);
+    tile.AuthorizeAutoLogon();
+    tile.GetSerialization(&response, &data, nullptr, nullptr);
+    tile.ReportResult(STATUS_LOGON_FAILURE, STATUS_SUCCESS, nullptr, nullptr);
+    Expect(response == CPGSR_RETURN_CREDENTIAL_FINISHED && savedPinSeals == 1 && lockDepth == 0,
+           "a tap whose enrollment changed meanwhile, or that failed, seals nothing");
 
     TileEvents events;
     tile._pCredProvCredentialEvents = &events;

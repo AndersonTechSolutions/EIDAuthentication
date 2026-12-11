@@ -39,8 +39,34 @@ sequenceDiagram
 |---|---|---|
 | Card's private key | Inside the card chip | The PIN. Cannot be exported. |
 | Windows password | An encrypted blob in the Windows LSA secret store | A random AES-256 key, itself wrapped (RSA) to the card's public key. Only the card can unwrap it. |
-| Saved PIN (optional convenience) | LSA secret, per user | Readable only by SYSTEM and administrators |
+| Saved PIN (optional convenience) | LSA secret, per user | Sealed by this computer's TPM 2.0 when it has one, see below. Readable only by SYSTEM and administrators. |
 | Which cards are trusted | Windows certificate stores | Admin-controlled |
+
+## How a saved PIN is protected
+
+On a computer with a usable TPM 2.0, a saved PIN is encrypted before it is stored. The key is an RSA-2048
+machine key named `EIDAuthentication Saved PIN` in the Microsoft Platform Crypto Provider, so its private part
+never leaves the TPM. The encrypted PIN also carries the account it belongs to (or the station), so it opens
+only for that account. Reading a PIN only opens the existing key. Saving creates the key the first time.
+
+- **What it protects against: offline theft.** A copied disk, registry hive or backup holds only ciphertext.
+  Opening it needs this computer's TPM.
+- **What it does not protect against: an administrator on the running computer.** SYSTEM and administrators
+  can ask the TPM to open the PIN, as EID itself does at the sign-in screen.
+- **No usable TPM.** When Windows reports no TPM, or only a TPM 1.2, PINs stay in LSA secrets only. Event 1014
+  warns about it once per computer. Any other TPM error stops the save: the PIN is never stored unprotected
+  because the TPM was busy or refused.
+- **A sealed PIN is never replaced by an unprotected one.** If the TPM later disappears (cleared, disabled in
+  the firmware) the tile asks for the PIN, and saving it again is refused with event 1014 until an administrator
+  clears the saved PIN (`-Clear -User <name>`).
+- **PINs saved by older versions** stay readable. Each is sealed at its next tap sign-in, or at the next sign-in
+  with the PIN typed. `-List` shows each PIN's protection: `tpm` or `lsa`.
+- **Old copies.** EID writes every secret twice so that LSA's copy of the previous value no longer holds the old
+  PIN. Copies made before a PIN was sealed can still hold it: backups, shadow copies, older disk images, registry
+  transaction logs and freed registry space. Where that matters, change the card PIN after the upgrade.
+- **After a TPM clear or replacement** the old key no longer opens the PINs, so each must be typed. If saving
+  then keeps failing with event 1014, an administrator deletes the key and each user types the PIN once:
+  `[System.Security.Cryptography.CngKey]::Open('EIDAuthentication Saved PIN', (New-Object System.Security.Cryptography.CngProvider('Microsoft Platform Crypto Provider')), 'MachineKey').Delete()`
 
 ## Enrolling a card
 
@@ -81,7 +107,7 @@ the Disallowed store is the control. Blocking must be done on each PC that could
 - UAC prompts do not get a card tile. Users type their password there.
 - Manual card copies use `eid-autologon-pin.ps1 -ExportCard -NoPin` and `-ImportCard`. The
   employee types the PIN once on a destination without a saved or legacy fallback PIN. The native protected import interface accepts a PIN
-  over a local SYSTEM pipe and commits the credential and PIN in one LSA record.
+  over a local SYSTEM pipe, seals it with the TPM when there is one, and commits the credential and PIN in one LSA record.
 - Every sign-in, enrollment and PIN change is written to the Windows **Application** log, source
   `EIDAuthentication`. See the event table in the README.
 
