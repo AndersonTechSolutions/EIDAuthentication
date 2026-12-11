@@ -256,7 +256,13 @@ int wmain(int argc, wchar_t** argv)
     stage.insert(stage.end(), 41, 0);
     stage[stage.size() - 41] = 1;
     AppendExpiry(stage);
+    stage[8] += 34;
+    stage.insert(stage.end(), 32, 0x25);
+    stage.insert(stage.end(), {'{', '}'});
     RunExchange(argv[1], "stage refusing a synthetic cleartext record", stage, ERROR_INVALID_DATA, true);
+    std::vector<BYTE> recover = inspect;
+    recover[6] = 6;
+    RunExchange(argv[1], "recovery with a synthetic missing account", recover, NERR_UserNotFound, true);
     std::vector<BYTE> truncated = inspect;
     truncated.pop_back();
     RunExchange(argv[1], "truncated request", truncated, ERROR_INVALID_DATA, true);

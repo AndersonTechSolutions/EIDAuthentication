@@ -9,6 +9,9 @@ constexpr size_t EnrollmentRecordHeaderSize = 32;
 constexpr size_t EnrollmentTransferHeaderSize = 64;
 constexpr size_t EnrollmentRecordMaxBytes = 0xfffe;
 constexpr size_t EnrollmentPinMaxBytes = 128;
+constexpr size_t EnrollmentRecoveryDigestSize = 32;
+constexpr size_t EnrollmentRecoveryAuthorizationMaxBytes = 4096;
+constexpr size_t EnrollmentRecoveryMaxBytes = EnrollmentRecoveryDigestSize + EnrollmentRecoveryAuthorizationMaxBytes;
 
 struct EnrollmentRecordView
 {
@@ -20,6 +23,8 @@ struct EnrollmentRecordView
 	bool stale;
 	const uint8_t* transferId;
 	const uint8_t* activationRevision;
+	const uint8_t* evidence;
+	size_t evidenceSize;
 };
 
 inline bool IsEmptyEnrollmentRevision(const uint8_t* revision)
@@ -33,14 +38,16 @@ inline bool AwaitingEnrollmentActivation(const EnrollmentRecordView& record)
 	return record.transferId && !record.activationRevision;
 }
 
-enum class TransferStatus { Missing, Waiting, Active };
+enum class TransferStatus { Missing, Waiting, PolicyDisabled, Active };
 
-inline TransferStatus EnrollmentTransferStatus(const EnrollmentRecordView& record, const uint8_t* transferId)
+inline TransferStatus EnrollmentTransferStatus(const EnrollmentRecordView& record, const uint8_t* transferId,
+	bool tapEnabled = true)
 {
 	if (!record.transferId || memcmp(record.transferId, transferId, EnrollmentRevisionSize) != 0)
 		return TransferStatus::Missing;
-	return record.activationRevision && record.pinSize && !record.stale ?
-		TransferStatus::Active : TransferStatus::Waiting;
+	if (!record.activationRevision || !record.pinSize || record.stale)
+		return TransferStatus::Waiting;
+	return tapEnabled ? TransferStatus::Active : TransferStatus::PolicyDisabled;
 }
 
 inline bool IsEnrollmentPin(const uint8_t* pin, size_t size)
@@ -55,19 +62,31 @@ inline bool IsEnrollmentPin(const uint8_t* pin, size_t size)
 	return true;
 }
 
-inline size_t EnrollmentRecordSize(size_t credentialSize, size_t pinSize, bool transferred = false)
+inline bool IsEnrollmentRecoveryEvidence(const uint8_t* evidence, size_t size)
 {
-	if (credentialSize > EnrollmentRecordMaxBytes || pinSize > EnrollmentPinMaxBytes)
+	if (!evidence || size < EnrollmentRecoveryDigestSize + 2 || size > EnrollmentRecoveryMaxBytes)
+		return false;
+	const uint8_t* envelope = evidence + EnrollmentRecoveryDigestSize;
+	return envelope[0] == '{' && evidence[size - 1] == '}' &&
+		!memchr(envelope, 0, size - EnrollmentRecoveryDigestSize);
+}
+
+inline size_t EnrollmentRecordSize(size_t credentialSize, size_t pinSize, bool transferred = false,
+	size_t evidenceSize = 0)
+{
+	if (credentialSize > EnrollmentRecordMaxBytes || pinSize > EnrollmentPinMaxBytes ||
+		evidenceSize > EnrollmentRecoveryMaxBytes || (evidenceSize && !transferred))
 		return 0;
 	const size_t headerSize = transferred ? EnrollmentTransferHeaderSize : EnrollmentRecordHeaderSize;
-	const size_t size = headerSize + credentialSize + (credentialSize % 2) + pinSize;
+	const size_t size = headerSize + credentialSize + (credentialSize % 2) + pinSize + evidenceSize + (evidenceSize % 2);
 	return size <= EnrollmentRecordMaxBytes ? size : 0;
 }
 
 inline bool CanStageEnrollmentCredential(size_t credentialSize)
 {
-	// Both copy endpoints must leave room for a maximum-length PIN at activation.
-	return credentialSize && EnrollmentRecordSize(credentialSize, EnrollmentPinMaxBytes, true) != 0;
+	// Both endpoints reserve the full recovery envelope and the PIN learned at activation.
+	return credentialSize && EnrollmentRecordSize(credentialSize, EnrollmentPinMaxBytes,
+		true, EnrollmentRecoveryMaxBytes) != 0;
 }
 
 inline bool ReadEnrollmentRecord(const uint8_t* data, size_t size, EnrollmentRecordView* record)
@@ -80,11 +99,13 @@ inline bool ReadEnrollmentRecord(const uint8_t* data, size_t size, EnrollmentRec
 	// even on a 32-bit build. The PIN is stored in UTF-16LE without a terminator.
 	uint32_t header[4];
 	memcpy(header, data, sizeof(header));
-	const bool transferred = header[0] == 3;
+	const bool recoverable = header[0] == 4;
+	const bool transferred = header[0] == 3 || recoverable;
 	const uint32_t credentialSize = header[2];
 	const uint32_t pinSize = header[3];
-	if ((!transferred && header[0] != 2) || header[1] > 1 ||
-		EnrollmentRecordSize(credentialSize, pinSize, transferred) != size ||
+	const size_t baseSize = EnrollmentRecordSize(credentialSize, pinSize, transferred);
+	if ((!transferred && header[0] != 2) || header[1] > 1 || !baseSize ||
+		(recoverable ? size <= baseSize : size != baseSize) ||
 		IsEmptyEnrollmentRevision(data + sizeof(header)))
 		return false;
 
@@ -113,6 +134,15 @@ inline bool ReadEnrollmentRecord(const uint8_t* data, size_t size, EnrollmentRec
 	const uint8_t* pin = data + credentialEnd + credentialSize % 2;
 	if (!IsEnrollmentPin(pin, pinSize))
 		return false;
+	size_t evidenceSize = 0;
+	if (recoverable)
+	{
+		// The JSON envelope ends with '}'. A trailing zero is the optional LSA alignment byte.
+		evidenceSize = size - baseSize - (data[size - 1] == 0);
+		if (!IsEnrollmentRecoveryEvidence(data + baseSize, evidenceSize) ||
+			EnrollmentRecordSize(credentialSize, pinSize, true, evidenceSize) != size)
+			return false;
+	}
 
 	record->revision = data + sizeof(header);
 	record->credential = credentialSize ? data + credentialStart : nullptr;
@@ -122,12 +152,14 @@ inline bool ReadEnrollmentRecord(const uint8_t* data, size_t size, EnrollmentRec
 	record->stale = header[1] != 0;
 	record->transferId = transferId;
 	record->activationRevision = activationRevision;
+	record->evidence = recoverable ? data + baseSize : nullptr;
+	record->evidenceSize = evidenceSize;
 	return true;
 }
 
 inline void WriteEnrollmentRecord(uint8_t* data, const EnrollmentRecordView& record)
 {
-	const uint32_t header[] = { record.transferId ? 3U : 2U, record.stale ? 1U : 0U,
+	const uint32_t header[] = { record.evidenceSize ? 4U : (record.transferId ? 3U : 2U), record.stale ? 1U : 0U,
 		static_cast<uint32_t>(record.credentialSize), static_cast<uint32_t>(record.pinSize) };
 	memcpy(data, header, sizeof(header));
 	memcpy(data + sizeof(header), record.revision, EnrollmentRevisionSize);
@@ -146,8 +178,16 @@ inline void WriteEnrollmentRecord(uint8_t* data, const EnrollmentRecordView& rec
 		memcpy(payload, record.credential, record.credentialSize);
 	if (record.credentialSize % 2)
 		payload[record.credentialSize] = 0;
+	payload += record.credentialSize + record.credentialSize % 2;
 	if (record.pinSize)
-		memcpy(payload + record.credentialSize + record.credentialSize % 2, record.pin, record.pinSize);
+		memcpy(payload, record.pin, record.pinSize);
+	if (record.evidenceSize)
+	{
+		payload += record.pinSize;
+		memcpy(payload, record.evidence, record.evidenceSize);
+		if (record.evidenceSize % 2)
+			payload[record.evidenceSize] = 0;
+	}
 }
 
 // The caller holds the writer lock and checks whether a missing record is
@@ -164,10 +204,15 @@ Result CompareAndCommitEnrollment(const EnrollmentRecordView& current, const uin
 	return store(candidate);
 }
 
-template<class Result, class Store>
+template<class Result, class Store, class Replay>
 Result CompareAndStageEnrollment(const EnrollmentRecordView& current, const uint8_t* expectedRevision,
-	EnrollmentRecordView candidate, Result conflict, Result occupied, Store store)
+	EnrollmentRecordView candidate, Result conflict, Result occupied, Store store, Replay replay)
 {
+	if (current.transferId && current.evidenceSize && candidate.evidence &&
+		current.evidenceSize == candidate.evidenceSize &&
+		!memcmp(current.evidence, candidate.evidence, current.evidenceSize))
+		return replay(current.transferId);
+
 	return CompareAndCommitEnrollment(current, expectedRevision, candidate, conflict,
 		[&](const EnrollmentRecordView& replacement) -> Result
 		{

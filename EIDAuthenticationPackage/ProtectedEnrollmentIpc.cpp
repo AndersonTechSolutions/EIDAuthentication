@@ -188,17 +188,17 @@ namespace
         return WriteExact(pipe, message, sizeof(message));
     }
 
-    struct CryptedExport
+    struct ResponsePayload
     {
-        BYTE* record = nullptr;
+        BYTE* bytes = nullptr;
         DWORD size = 0;
 
-        ~CryptedExport()
+        ~ResponsePayload()
         {
-            if (record)
+            if (bytes)
             {
-                SecureZeroMemory(record, size);
-                HeapFree(GetProcessHeap(), 0, record);
+                SecureZeroMemory(bytes, size);
+                HeapFree(GetProcessHeap(), 0, bytes);
             }
         }
     };
@@ -210,7 +210,7 @@ namespace
         target[source.units] = 0;
     }
 
-    DWORD RunRequest(const Request& request, BYTE revision[RevisionSize], CryptedExport& exported)
+    DWORD RunRequest(const Request& request, BYTE revision[RevisionSize], ResponsePayload& payload)
     {
         WCHAR account[MaxAccountUnits + 1];
         DecodeString(request.account, account);
@@ -235,14 +235,18 @@ namespace
             break;
         case Operation::Stage:
             success = EIDStageProtectedEnrollment(account, expectedSid, request.revision,
-                request.certSha256, request.credential, request.credentialSize, request.expiresAt, revision);
+                request.certSha256, request.credential, request.credentialSize, request.expiresAt,
+                request.evidence, request.evidenceSize, revision);
             break;
         case Operation::Activation:
             success = EIDReadEnrollmentActivation(account, expectedSid, request.revision, request.certSha256, revision);
             break;
         case Operation::ExportCrypted:
             success = EIDExportCryptedEnrollment(account, expectedSid, request.certSha256,
-                request.expiresAt, MaxCredentialSize, &exported.record, &exported.size);
+                request.expiresAt, MaxCredentialSize, &payload.bytes, &payload.size);
+            break;
+        case Operation::Recover:
+            success = EIDReadEnrollmentRecovery(account, expectedSid, revision, &payload.bytes, &payload.size);
             break;
         }
         const DWORD status = success ? ERROR_SUCCESS : GetLastError();
@@ -251,7 +255,7 @@ namespace
         return !success && status == ERROR_SUCCESS ? ERROR_GEN_FAILURE : status;
     }
 
-    DWORD ReadRequest(HANDLE pipe, BYTE revision[RevisionSize], CryptedExport& exported)
+    DWORD ReadRequest(HANDLE pipe, BYTE revision[RevisionSize], ResponsePayload& payload)
     {
         BYTE bytes[HeaderSize];
         Header header{};
@@ -273,7 +277,7 @@ namespace
         DWORD status = ERROR_INVALID_DATA;
         if (ReadExact(pipe, frame + HeaderSize, header.bodySize) && ParseRequest(frame, size, request)
             && EndOfRequest(pipe))
-            status = RunRequest(request, revision, exported);
+            status = RunRequest(request, revision, payload);
 
         SecureZeroMemory(frame, size);
         HeapFree(GetProcessHeap(), 0, frame);
@@ -311,17 +315,17 @@ extern "C" VOID CALLBACK ProtectedEnrollmentV1(HWND, HINSTANCE, LPSTR command, i
     }
 
     BYTE revision[RevisionSize]{};
-    CryptedExport exported;
-    const DWORD status = ReadRequest(startup.hStdInput, revision, exported);
+    ResponsePayload payload;
+    const DWORD status = ReadRequest(startup.hStdInput, revision, payload);
     if (!WriteResponse(startup.hStdOutput, ResponseKind::Result, status, revision))
         return;
-    if (status == ERROR_SUCCESS && exported.record)
+    if (status == ERROR_SUCCESS && payload.bytes)
     {
         BYTE size[4];
         for (size_t index = 0; index < sizeof(size); ++index)
-            size[index] = static_cast<BYTE>(exported.size >> (index * 8));
+            size[index] = static_cast<BYTE>(payload.size >> (index * 8));
         if (!WriteExact(startup.hStdOutput, size, sizeof(size))
-            || !WriteExact(startup.hStdOutput, exported.record, exported.size))
+            || !WriteExact(startup.hStdOutput, payload.bytes, payload.size))
             return;
     }
     FlushFileBuffers(startup.hStdOutput);

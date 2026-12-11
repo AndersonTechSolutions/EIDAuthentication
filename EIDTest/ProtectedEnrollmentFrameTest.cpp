@@ -81,21 +81,45 @@ static void TestPinlessTransfer()
     stage[14] = 0;
     stage.resize(stage.size() - 2);
     stage.insert(stage.end(), {0x21, 0x43, 0x65, 0x87, 1, 0, 0, 0});
+    Expect(!Decode(stage), "stage without its recovery evidence was accepted");
+    const size_t evidenceOffset = stage.size();
+    stage.insert(stage.end(), 32, 0x36);
+    stage.insert(stage.end(), {'{', '}'});
+    stage[8] += 34;
     Request request{};
     Expect(ParseRequest(stage.data(), stage.size(), request), "valid PIN-free stage was rejected");
     Expect(request.revision[15] == 0x32 && request.certSha256[31] == 0x5A
         && request.credentialSize == 3 && !request.pin.encoded && !request.pin.units
-        && request.expiresAt == 0x187654321ULL,
+        && request.expiresAt == 0x187654321ULL && request.evidenceSize == 34
+        && request.evidence[0] == 0x36 && request.evidence[32] == '{',
         "stage decoded unexpected secret fields");
 
     Bytes stagedWithPin = CommitFrame();
     stagedWithPin[6] = 3;
     Expect(!Decode(stagedWithPin), "stage accepted a PIN");
     Bytes expired = stage;
-    std::fill(expired.end() - 8, expired.end(), 0);
+    std::fill(expired.begin() + evidenceOffset - 8, expired.begin() + evidenceOffset, 0);
     Expect(!Decode(expired), "stage accepted a zero deadline");
     stage.pop_back();
-    Expect(!Decode(stage), "stage accepted a partial deadline");
+    Expect(!Decode(stage), "stage accepted partial recovery evidence");
+
+    Bytes oversized = expired;
+    oversized[evidenceOffset - 8] = 1;
+    oversized.resize(evidenceOffset + 32 + 4097, 'x');
+    const size_t bodySize = oversized.size() - HeaderSize;
+    oversized[8] = static_cast<uint8_t>(bodySize);
+    oversized[9] = static_cast<uint8_t>(bodySize >> 8);
+    Expect(!Decode(oversized), "stage accepted an oversized recovery envelope");
+
+    Bytes recover = inspect;
+    recover[6] = 6;
+    Expect(ParseRequest(recover.data(), recover.size(), request), "valid recovery query was rejected");
+    Expect(request.operation == Operation::Recover && request.sid[8] == 21 && !request.revision &&
+        !request.certSha256 && !request.credential && !request.pin.encoded && !request.evidence,
+        "recovery request accepted more than the account SID");
+    recover[8] += 1;
+    recover.push_back(0);
+    Expect(!Decode(recover), "recovery query accepted trailing data");
 
     Bytes activation = inspect;
     activation[6] = 4;

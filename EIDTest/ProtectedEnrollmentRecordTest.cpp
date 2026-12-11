@@ -9,10 +9,10 @@ int main()
     // A size that can stage with zero PIN bytes must still leave room for activation.
     assert(EnrollmentRecordSize(65374, 0, true) > 0);
     assert(EnrollmentRecordSize(65374, EnrollmentPinMaxBytes, true) == 0);
-    assert(CanStageEnrollmentCredential(65341));
-    assert(CanStageEnrollmentCredential(65342));
-    assert(!CanStageEnrollmentCredential(65343));
-    assert(!CanStageEnrollmentCredential(65344));
+    assert(CanStageEnrollmentCredential(61213));
+    assert(CanStageEnrollmentCredential(61214));
+    assert(!CanStageEnrollmentCredential(61215));
+    assert(!CanStageEnrollmentCredential(61216));
     // Version, stale flag, sizes, revision, credential (odd length), alignment byte, UTF-16 PIN.
     const uint8_t record[] = {
         2, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0,
@@ -56,7 +56,7 @@ int main()
     const uint8_t nextRevision[16] = { 0x58 };
     EnrollmentRecordView candidate = {
         nullptr, candidateCredential, sizeof(candidateCredential),
-        candidatePin, sizeof(candidatePin), true, nullptr, nullptr
+        candidatePin, sizeof(candidatePin), true, nullptr, nullptr, nullptr, 0
     };
     assert(ReadEnrollmentRecord(record, sizeof(record), &view));
     uint8_t persisted[sizeof(record)];
@@ -119,7 +119,7 @@ int main()
     // An abandoned stage can be replaced at the inspected revision. An old
     // authorization must fail before it gets to the store.
     const EnrollmentRecordView pendingCandidate = {
-        nullptr, candidateCredential, sizeof(candidateCredential), nullptr, 0, false, nullptr, nullptr
+        nullptr, candidateCredential, sizeof(candidateCredential), nullptr, 0, false, nullptr, nullptr, nullptr, 0
     };
     unsigned stageWrites = 0;
     const auto stageStore = [&](const EnrollmentRecordView& replacement) -> unsigned
@@ -129,11 +129,12 @@ int main()
         return 0;
     };
     const unsigned occupied = 183;
+    const auto unexpectedReplay = [](const uint8_t*) -> unsigned { assert(false); return 0; };
     EnrollmentRecordView local = {};
     assert(ReadEnrollmentRecord(record, sizeof(record), &local));
-    assert(CompareAndStageEnrollment(local, local.revision, pendingCandidate, conflict, occupied, stageStore) == occupied);
-    assert(CompareAndStageEnrollment(view, nextRevision, pendingCandidate, conflict, occupied, stageStore) == conflict);
-    assert(CompareAndStageEnrollment(view, view.revision, pendingCandidate, conflict, occupied, stageStore) == 0);
+    assert(CompareAndStageEnrollment(local, local.revision, pendingCandidate, conflict, occupied, stageStore, unexpectedReplay) == occupied);
+    assert(CompareAndStageEnrollment(view, nextRevision, pendingCandidate, conflict, occupied, stageStore, unexpectedReplay) == conflict);
+    assert(CompareAndStageEnrollment(view, view.revision, pendingCandidate, conflict, occupied, stageStore, unexpectedReplay) == 0);
     assert(stageWrites == 1);
     staged[32] = 0;
     assert(!ReadEnrollmentRecord(staged, sizeof(staged), &view));
@@ -154,7 +155,7 @@ int main()
     assert(view.transferId[0] == 0x35 && view.activationRevision[0] == 0x42 && view.revision[0] == 0x58);
     assert(view.pinSize == sizeof(candidatePin) && view.credentialSize == sizeof(candidateCredential));
     assert(EnrollmentTransferStatus(view, stageId) == TransferStatus::Active);
-    assert(CompareAndStageEnrollment(view, view.revision, pendingCandidate, conflict, occupied, stageStore) == occupied);
+    assert(CompareAndStageEnrollment(view, view.revision, pendingCandidate, conflict, occupied, stageStore, unexpectedReplay) == occupied);
     assert(stageWrites == 1);
 
     // Clearing a PIN or marking the password stale must not replay old
@@ -164,17 +165,98 @@ int main()
     WriteEnrollmentRecord(activated, candidate);
     assert(ReadEnrollmentRecord(activated, EnrollmentRecordSize(candidate.credentialSize, 0, true), &view));
     assert(EnrollmentTransferStatus(view, stageId) == TransferStatus::Waiting);
-    assert(CompareAndStageEnrollment(view, view.revision, pendingCandidate, conflict, occupied, stageStore) == occupied);
+    assert(CompareAndStageEnrollment(view, view.revision, pendingCandidate, conflict, occupied, stageStore, unexpectedReplay) == occupied);
     candidate.pin = candidatePin;
     candidate.pinSize = sizeof(candidatePin);
     candidate.stale = true;
     WriteEnrollmentRecord(activated, candidate);
     assert(ReadEnrollmentRecord(activated, activatedSize, &view));
     assert(EnrollmentTransferStatus(view, stageId) == TransferStatus::Waiting);
-    assert(CompareAndStageEnrollment(view, view.revision, pendingCandidate, conflict, occupied, stageStore) == occupied);
+    assert(CompareAndStageEnrollment(view, view.revision, pendingCandidate, conflict, occupied, stageStore, unexpectedReplay) == occupied);
     assert(stageWrites == 1);
     memset(activated + 48, 0, EnrollmentRevisionSize);
     assert(!ReadEnrollmentRecord(activated, activatedSize, &view));
+
+    // Drop the first reply after the write, then inspect only the persisted bytes.
+    uint8_t evidence[EnrollmentRecoveryDigestSize + 3] = {};
+    evidence[0] = 0x76;
+    memcpy(evidence + EnrollmentRecoveryDigestSize, "{ }", 3);
+    EnrollmentRecordView recoverable = pendingCandidate;
+    recoverable.evidence = evidence;
+    recoverable.evidenceSize = sizeof(evidence);
+    assert(EnrollmentTransferStatus(candidate, stageId, false) == TransferStatus::Waiting);
+    uint8_t snapshot[160] = {};
+    unsigned recoveryWrites = 0;
+    const auto stageRecovery = [&](EnrollmentRecordView next) -> unsigned
+    {
+        next.revision = stageId;
+        next.transferId = stageId;
+        ++recoveryWrites;
+        WriteEnrollmentRecord(snapshot, next);
+        return ioFailure; // successful write followed by loss of the reply
+    };
+    const auto replayRecovery = [&](const uint8_t* storedId) -> unsigned
+    {
+        assert(!memcmp(storedId, stageId, EnrollmentRevisionSize));
+        return 0;
+    };
+    assert(CompareAndStageEnrollment(absent, emptyRevision, recoverable, conflict, occupied,
+        stageRecovery, replayRecovery) == ioFailure);
+    const size_t pendingSize = EnrollmentRecordSize(recoverable.credentialSize, 0, true, sizeof(evidence));
+    EnrollmentRecordView recovered = {};
+    assert(ReadEnrollmentRecord(snapshot, pendingSize, &recovered));
+    assert(recovered.evidenceSize == sizeof(evidence)
+        && memcmp(recovered.evidence, evidence, sizeof(evidence)) == 0);
+    assert(CompareAndStageEnrollment(recovered, emptyRevision, recoverable, conflict, occupied,
+        stageRecovery, replayRecovery) == 0);
+    evidence[0] ^= 1;
+    assert(CompareAndStageEnrollment(recovered, emptyRevision, recoverable, conflict, occupied,
+        stageRecovery, replayRecovery) == conflict);
+    evidence[0] ^= 1;
+    evidence[EnrollmentRecoveryDigestSize + 1] = 'X';
+    assert(CompareAndStageEnrollment(recovered, emptyRevision, recoverable, conflict, occupied,
+        stageRecovery, replayRecovery) == conflict);
+    evidence[EnrollmentRecoveryDigestSize + 1] = ' ';
+    assert(recoveryWrites == 1);
+
+    // An odd-length authorization needs exactly one alignment byte in the LSA value.
+    EnrollmentRecordView invalidRecovery = {};
+    assert(!ReadEnrollmentRecord(snapshot, pendingSize - 1, &invalidRecovery));
+    assert(!ReadEnrollmentRecord(snapshot, pendingSize + 1, &invalidRecovery));
+
+    EnrollmentRecordView activatedRecovery = recovered;
+    activatedRecovery.revision = nextRevision;
+    activatedRecovery.activationRevision = activatedAt;
+    activatedRecovery.pin = candidatePin;
+    activatedRecovery.pinSize = sizeof(candidatePin);
+    uint8_t afterActivation[160] = {};
+    WriteEnrollmentRecord(afterActivation, activatedRecovery);
+    const size_t recoveredActivatedSize = EnrollmentRecordSize(activatedRecovery.credentialSize,
+        activatedRecovery.pinSize, true, activatedRecovery.evidenceSize);
+    assert(ReadEnrollmentRecord(afterActivation, recoveredActivatedSize, &recovered));
+    assert(recovered.evidenceSize == sizeof(evidence)
+        && memcmp(recovered.evidence, evidence, sizeof(evidence)) == 0);
+    assert(EnrollmentTransferStatus(recovered, stageId, false) == TransferStatus::PolicyDisabled);
+    assert(EnrollmentTransferStatus(recovered, nextRevision, false) == TransferStatus::Missing);
+    assert(EnrollmentTransferStatus(recovered, stageId, true) == TransferStatus::Active);
+    assert(CompareAndStageEnrollment(recovered, emptyRevision, recoverable, conflict, occupied,
+        stageRecovery, replayRecovery) == 0);
+    assert(recoveryWrites == 1);
+
+    // A local password repair changes the stored credential bytes and the PIN can be
+    // cleared independently. Both mutations retain the exact evidence for this transfer.
+    const uint8_t repairedCredential[] = { 0x19, 0x26, 0x54 };
+    EnrollmentRecordView repaired = recovered;
+    repaired.credential = repairedCredential;
+    repaired.credentialSize = sizeof(repairedCredential);
+    repaired.pin = nullptr;
+    repaired.pinSize = 0;
+    WriteEnrollmentRecord(snapshot, repaired);
+    const size_t repairedSize = EnrollmentRecordSize(repaired.credentialSize, 0, true, repaired.evidenceSize);
+    assert(ReadEnrollmentRecord(snapshot, repairedSize, &recovered));
+    assert(recovered.evidenceSize == sizeof(evidence)
+        && memcmp(recovered.evidence, evidence, sizeof(evidence)) == 0);
+    assert(EnrollmentTransferStatus(recovered, stageId, true) == TransferStatus::Waiting);
 
     const uint8_t sequence[] = { 0x30, 2, 5, 0 };
     assert(IsSingleDerSequence(sequence, sizeof(sequence)));
