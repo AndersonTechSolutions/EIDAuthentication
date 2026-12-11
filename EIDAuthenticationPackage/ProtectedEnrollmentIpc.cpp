@@ -235,14 +235,14 @@ namespace
             break;
         case Operation::Stage:
             success = EIDStageProtectedEnrollment(account, expectedSid, request.revision,
-                request.certSha256, request.credential, request.credentialSize, revision);
+                request.certSha256, request.credential, request.credentialSize, request.expiresAt, revision);
             break;
         case Operation::Activation:
             success = EIDReadEnrollmentActivation(account, expectedSid, request.revision, request.certSha256, revision);
             break;
         case Operation::ExportCrypted:
             success = EIDExportCryptedEnrollment(account, expectedSid, request.certSha256,
-                MaxCredentialSize, &exported.record, &exported.size);
+                request.expiresAt, MaxCredentialSize, &exported.record, &exported.size);
             break;
         }
         const DWORD status = success ? ERROR_SUCCESS : GetLastError();

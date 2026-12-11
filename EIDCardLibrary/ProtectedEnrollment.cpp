@@ -707,9 +707,24 @@ BOOL EIDReadEnrollmentRevision(PCWSTR account, PCWSTR expectedSid, BYTE revision
 	return Finish(error);
 }
 
+static bool ProtectedCopyDeadlineIsLive(ULONGLONG expiresAt)
+{
+	FILETIME systemTime = {};
+	GetSystemTimeAsFileTime(&systemTime);
+	ULARGE_INTEGER ticks = {};
+	ticks.LowPart = systemTime.dwLowDateTime;
+	ticks.HighPart = systemTime.dwHighDateTime;
+	constexpr ULONGLONG epoch = 11644473600ULL;
+	const ULONGLONG seconds = ticks.QuadPart / 10000000ULL;
+	if (seconds < epoch)
+		return false;
+	const ULONGLONG now = seconds - epoch;
+	return expiresAt > now && expiresAt - now <= 90;
+}
+
 static BOOL WriteProtectedEnrollment(PCWSTR account, PCWSTR expectedSid,
 	const BYTE expectedRevision[16], const BYTE expectedCertSha256[32],
-	const BYTE* credential, DWORD credentialSize, PCWSTR pin, BYTE committedRevision[16])
+	const BYTE* credential, DWORD credentialSize, PCWSTR pin, ULONGLONG expiresAt, BYTE committedRevision[16])
 {
 	if (!expectedRevision || !expectedCertSha256 || !committedRevision)
 		return Finish(ERROR_INVALID_PARAMETER);
@@ -720,7 +735,7 @@ static BOOL WriteProtectedEnrollment(PCWSTR account, PCWSTR expectedSid,
 	error = MeasurePin(pin, &pinSize);
 	if (error != ERROR_SUCCESS)
 		return Finish(error);
-	if (!EnrollmentRecordSize(credentialSize, pinSize, !pin))
+	if (!EnrollmentRecordSize(credentialSize, pin ? pinSize : EnrollmentPinMaxBytes, !pin))
 		return Finish(ERROR_INVALID_DATA);
 
 	const BYTE* der = NULL;
@@ -767,6 +782,8 @@ static BOOL WriteProtectedEnrollment(PCWSTR account, PCWSTR expectedSid,
 			status = ResolveLocalAccount(account, expectedSid, &verifiedRid);
 			if (status != ERROR_SUCCESS || verifiedRid != rid)
 				return status == ERROR_SUCCESS ? ERROR_NONE_MAPPED : status;
+			if (!pin && !ProtectedCopyDeadlineIsLive(expiresAt))
+				return ERROR_TIMEOUT;
 			return WriteRecord(rid, replacement, committedRevision, pin ? TransferWrite::Preserve : TransferWrite::Stage);
 		});
 	if (error == ERROR_SUCCESS)
@@ -785,19 +802,19 @@ BOOL EIDCommitProtectedEnrollment(PCWSTR account, PCWSTR expectedSid,
 	if (!pin)
 		return Finish(ERROR_INVALID_PARAMETER);
 	return WriteProtectedEnrollment(account, expectedSid, expectedRevision, expectedCertSha256,
-		credential, credentialSize, pin, committedRevision);
+		credential, credentialSize, pin, 0, committedRevision);
 }
 
 BOOL EIDStageProtectedEnrollment(PCWSTR account, PCWSTR expectedSid,
 	const BYTE expectedRevision[16], const BYTE expectedCertSha256[32],
-	const BYTE* credential, DWORD credentialSize, BYTE transferId[16])
+	const BYTE* credential, DWORD credentialSize, ULONGLONG expiresAt, BYTE transferId[16])
 {
 	return WriteProtectedEnrollment(account, expectedSid, expectedRevision, expectedCertSha256,
-		credential, credentialSize, NULL, transferId);
+		credential, credentialSize, NULL, expiresAt, transferId);
 }
 
 BOOL EIDExportCryptedEnrollment(PCWSTR account, PCWSTR expectedSid, const BYTE expectedCertSha256[32],
-	DWORD maxCredentialSize, PBYTE* credential, DWORD* credentialSize)
+	ULONGLONG expiresAt, DWORD maxCredentialSize, PBYTE* credential, DWORD* credentialSize)
 {
 	*credential = NULL;
 	*credentialSize = 0;
@@ -852,6 +869,8 @@ BOOL EIDExportCryptedEnrollment(PCWSTR account, PCWSTR expectedSid, const BYTE e
 	if (error != ERROR_SUCCESS || verifiedRid != rid)
 		return Finish(error == ERROR_SUCCESS ? ERROR_NONE_MAPPED : error);
 
+	if (!ProtectedCopyDeadlineIsLive(expiresAt))
+		return Finish(ERROR_TIMEOUT);
 	PBYTE copy = static_cast<PBYTE>(HeapAlloc(GetProcessHeap(), 0, fieldSize));
 	if (!copy)
 		return Finish(ERROR_OUTOFMEMORY);

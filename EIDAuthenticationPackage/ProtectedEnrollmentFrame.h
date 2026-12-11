@@ -57,6 +57,7 @@ namespace ProtectedEnrollment
         const uint8_t* credential;
         uint32_t credentialSize;
         StringView pin;
+        uint64_t expiresAt;
     };
 
     inline uint16_t ReadU16(const uint8_t* bytes)
@@ -99,6 +100,8 @@ namespace ProtectedEnrollment
                 return false;
             expectedSize += RevisionSize + DigestSize + candidate.credentialSize
                 + 2 * candidate.pinUnits;
+            if (candidate.operation == Operation::Stage)
+                expectedSize += sizeof(uint64_t);
             break;
         case Operation::Activation:
         case Operation::ExportCrypted:
@@ -107,6 +110,8 @@ namespace ProtectedEnrollment
             expectedSize += DigestSize;
             if (candidate.operation == Operation::Activation)
                 expectedSize += RevisionSize;
+            else
+                expectedSize += sizeof(uint64_t);
             break;
         default:
             return false;
@@ -177,6 +182,13 @@ namespace ProtectedEnrollment
                 return false;
         }
 
+        if (candidate.operation == Operation::Stage || candidate.operation == Operation::ExportCrypted)
+        {
+            const uint8_t* deadline = bytes + size - sizeof(uint64_t);
+            candidate.expiresAt = ReadU32(deadline) | (static_cast<uint64_t>(ReadU32(deadline + 4)) << 32);
+            if (!candidate.expiresAt)
+                return false;
+        }
         request = candidate;
         return true;
     }

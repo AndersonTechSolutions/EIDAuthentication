@@ -77,20 +77,25 @@ static void TestPinlessTransfer()
     const Bytes inspect = InspectFrame();
     Bytes stage = CommitFrame();
     stage[6] = 3;
-    stage[8] -= 2;
+    stage[8] += 6;
     stage[14] = 0;
     stage.resize(stage.size() - 2);
+    stage.insert(stage.end(), {0x21, 0x43, 0x65, 0x87, 1, 0, 0, 0});
     Request request{};
     Expect(ParseRequest(stage.data(), stage.size(), request), "valid PIN-free stage was rejected");
     Expect(request.revision[15] == 0x32 && request.certSha256[31] == 0x5A
-        && request.credentialSize == 3 && !request.pin.encoded && !request.pin.units,
+        && request.credentialSize == 3 && !request.pin.encoded && !request.pin.units
+        && request.expiresAt == 0x187654321ULL,
         "stage decoded unexpected secret fields");
 
     Bytes stagedWithPin = CommitFrame();
     stagedWithPin[6] = 3;
     Expect(!Decode(stagedWithPin), "stage accepted a PIN");
+    Bytes expired = stage;
+    std::fill(expired.end() - 8, expired.end(), 0);
+    Expect(!Decode(expired), "stage accepted a zero deadline");
     stage.pop_back();
-    Expect(!Decode(stage), "stage accepted a partial credential");
+    Expect(!Decode(stage), "stage accepted a partial deadline");
 
     Bytes activation = inspect;
     activation[6] = 4;
@@ -105,11 +110,13 @@ static void TestPinlessTransfer()
 
     Bytes exportFrame = inspect;
     exportFrame[6] = 5;
-    exportFrame[8] += 32;
+    exportFrame[8] += 40;
     exportFrame.insert(exportFrame.end(), 32, 0x35);
+    exportFrame.insert(exportFrame.end(), {0x21, 0x43, 0x65, 0x87, 1, 0, 0, 0});
     Expect(ParseRequest(exportFrame.data(), exportFrame.size(), request), "valid crypted-record export was rejected");
     Expect(!request.revision && request.certSha256[31] == 0x35
-        && !request.credential && !request.pin.encoded, "export query decoded unexpected secret fields");
+        && !request.credential && !request.pin.encoded && request.expiresAt == 0x187654321ULL,
+        "export query decoded unexpected fields");
     exportFrame[14] = 1;
     Expect(!Decode(exportFrame), "export accepted a nonzero PIN length");
 }

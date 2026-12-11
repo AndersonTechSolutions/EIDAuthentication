@@ -74,6 +74,7 @@ sub-authorities and the `S-1-5-21` prefix. Inspect ends there. Commit and stage 
 | 32 | Expected SHA-256 digest of the certificate's DER encoding |
 | As declared | Existing EID stored-credential payload |
 | Twice the declared PIN length | UTF-16LE PIN, commit only |
+| 8 | Unsigned little-endian Unix-seconds expiration, Stage only |
 
 String lengths exclude a terminator. Embedded NULs and malformed UTF-16 are
 invalid. The body length must equal the sum of its fields. The frame limit is
@@ -83,7 +84,8 @@ to match storage validation. The zero revision is reserved for an account
 with no existing enrollment. The credential and PIN stay in process memory
 and private pipe buffers during the exchange.
 
-Stage accepts the same fields as commit with a zero PIN length. It compares the
+Stage accepts the same fields as commit with a zero PIN length, followed by an
+8-byte Unix-seconds expiration from the signed authorization. It compares the
 target revision and requires an empty slot. An occupied versioned slot returns
 `ERROR_ALREADY_EXISTS` (183). An occupied legacy slot returns
 `ERROR_NOT_SUPPORTED` (50). A failed revision comparison returns
@@ -103,7 +105,8 @@ credential invalidates it. Upgrade the authentication package and credential pro
 together before staging. The v0.5.0 credential provider cannot read staged
 records written by this version.
 
-Export crypted appends only a 32-byte certificate SHA-256 digest. It refuses
+ExportCrypted appends a 32-byte certificate SHA-256 digest and an 8-byte
+unsigned little-endian Unix-seconds expiration. It refuses
 cleartext, an unactivated staged donor, a disallowed or mismatched certificate,
 and a known stale source password (`ERROR_PASSWORD_EXPIRED`, 1330). A
 successful reply contains only the certificate, card-wrapped symmetric key,
@@ -129,3 +132,8 @@ little-endian record length and the exact record. Any other result ends after
 the 28-byte record. A missing or incomplete result leaves the outcome unknown. Inspect again before
 deciding whether to retry a commit. Use the protocol result to determine
 success because the rundll32 process exit code does not carry the result.
+
+Stage and ExportCrypted append an unsigned little-endian 64-bit Unix-seconds
+expiration from the broker-verified Odoo authorization. The native store checks
+it under the enrollment lock immediately before committing or copying the record.
+An elapsed deadline returns `ERROR_TIMEOUT` (1460).

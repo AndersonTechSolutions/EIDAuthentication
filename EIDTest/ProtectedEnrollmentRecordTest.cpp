@@ -6,6 +6,9 @@
 
 int main()
 {
+    // A size that can stage with zero PIN bytes must still leave room for activation.
+    assert(EnrollmentRecordSize(65374, 0, true) > 0);
+    assert(EnrollmentRecordSize(65374, EnrollmentPinMaxBytes, true) == 0);
     // Version, stale flag, sizes, revision, credential (odd length), alignment byte, UTF-16 PIN.
     const uint8_t record[] = {
         2, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0,
