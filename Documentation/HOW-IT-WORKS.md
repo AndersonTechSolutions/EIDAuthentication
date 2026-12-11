@@ -58,12 +58,12 @@ only for that account. Reading a PIN only opens the existing key. Saving creates
   because the TPM was busy or refused.
 - **A sealed PIN is never replaced by an unprotected one.** If the TPM later disappears (cleared, disabled in
   the firmware) the tile asks for the PIN, and saving it again is refused with event 1014 until an administrator
-  clears the saved PIN (`-Clear -User <name>`).
+  clears the saved PIN. Use `-Clear -User <name>` for an account or `-ClearStation` for the station.
 - **PINs saved by older versions** stay readable. Each is sealed at its next tap sign-in, or at the next sign-in
   with the PIN typed. `-List` shows each PIN's protection: `tpm` or `lsa`.
-- **Old copies.** EID writes every secret twice so that LSA's copy of the previous value no longer holds the old
-  PIN. Copies made before a PIN was sealed can still hold it: backups, shadow copies, older disk images, registry
-  transaction logs and freed registry space. Where that matters, change the card PIN after the upgrade.
+- **Old copies.** A backup or shadow copy made before migration can still hold the older LSA-only PIN.
+  The same applies to residual data in registry logs and freed registry space. Where that matters, change
+  the card PIN after the upgrade.
 - **After a TPM clear or replacement** the old key no longer opens the PINs, so each must be typed. If saving
   then keeps failing with event 1014, an administrator deletes the key and each user types the PIN once:
   `[System.Security.Cryptography.CngKey]::Open('EIDAuthentication Saved PIN', (New-Object System.Security.Cryptography.CngProvider('Microsoft Platform Crypto Provider')), 'MachineKey').Delete()`

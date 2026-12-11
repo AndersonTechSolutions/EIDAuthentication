@@ -328,6 +328,7 @@ BOOL CEIDCredential::CompletePending()
 			return FALSE;
 		}
 		EIDSetPasswordStale(dwRid, FALSE);
+		EIDProtectEnrollmentPin(dwRid, TRUE);
 		EIDAuditEvent(EVENTLOG_INFORMATION_TYPE, EID_EVENT_PASSWORD_UPDATED,
 			L"Updated the stored Windows password of %s (RID 0x%X) after a password change.", _szPendingAccount, dwRid);
 		return TRUE;

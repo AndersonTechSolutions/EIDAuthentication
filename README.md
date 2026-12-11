@@ -36,7 +36,7 @@ How it works: no EID code runs inside lsass, so LSA protection (`RunAsPPL`) stay
 - Revoking a card: put its certificate in the computer's `Disallowed` store (`LocalMachine\Disallowed`). From the next insertion it gets no tile and no tap sign-in. Online revocation (CRL/OCSP) is not checked, so a certificate without a CRL distribution point works.
 - UAC prompts get no card tile.
 - Uninstalling removes every saved PIN. The TPM key `EIDAuthentication Saved PIN` stays and opens nothing.
-- Older versions can't read TPM-sealed PINs, and can't read a protected enrollment that holds one. Before a downgrade, clear the saved PINs with `-Clear -User *`.
+- Older versions can't read TPM-sealed PINs, and can't read a protected enrollment that holds one. Before a downgrade, clear account PINs with `-Clear -User *` and the station PIN with `-ClearStation`.
 
 Install and upgrade:
 

@@ -27,7 +27,6 @@ uint32_t SavedPinKey::Probe(bool* usable)
 {
 	*usable = false;
 	TPM_DEVICE_INFO info = {};
-	info.structVersion = TPM_VERSION_20;
 	const TBS_RESULT result = Tbsi_GetDeviceInfo(sizeof(info), &info);
 	if (result == static_cast<TBS_RESULT>(TBS_E_TPM_NOT_FOUND))
 		return ERROR_SUCCESS;

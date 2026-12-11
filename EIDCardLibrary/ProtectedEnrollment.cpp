@@ -27,6 +27,7 @@
 namespace
 {
 	const WCHAR EnrollmentSecret[] = L"L$_EID_EnrollmentV2_%08X";
+	const PCWSTR EnrollmentPinSecrets[] = { L"L$_EID_EnrollmentPinA_%08X", L"L$_EID_EnrollmentPinB_%08X" };
 	const WCHAR LegacyCredentialSecret[] = L"L$_EID__%08X";
 	const WCHAR LegacyPinSecret[] = L"L$_EID_AutoLogonPin_%08X";
 	const WCHAR LegacyStationPinSecret[] = L"L$_EID_AutoLogonPin";
@@ -117,10 +118,6 @@ namespace
 		const USHORT length = static_cast<USHORT>(size);
 		LSA_UNICODE_STRING value = { length, length, reinterpret_cast<PWSTR>(const_cast<PBYTE>(bytes)) };
 		status = LsaStorePrivateData(policy, &name, bytes ? &value : NULL);
-		// LSA keeps the previous value of a secret. Store the value again so that copy
-		// no longer holds what was replaced, such as a legacy PIN.
-		if (status == STATUS_SUCCESS && bytes && LsaStorePrivateData(policy, &name, &value) != STATUS_SUCCESS)
-			EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING, L"Unable to replace the previous value of %s", key);
 		LsaClose(policy);
 		return status == STATUS_OBJECT_NAME_NOT_FOUND ? ERROR_FILE_NOT_FOUND : LsaError(status);
 	}
@@ -172,10 +169,23 @@ namespace
 
 	// Call only while holding the enrollment mutex. The one LSA value is the
 	// commit point, with no separate revision, stale flag, or PIN write.
-	DWORD WriteRecord(DWORD rid, EnrollmentRecordView record, BYTE* committedRevision = NULL)
+	DWORD WriteRecord(DWORD rid, EnrollmentRecordView record, BYTE* committedRevision = NULL,
+		int replacedReference = -1)
 	{
-		const size_t size = EnrollmentRecordSize(record.credentialSize, record.pinSize);
-		if (!size || ClassifySavedPin(record.pin, record.pinSize) == SavedPinForm::Invalid)
+		const BYTE* overflow = NULL;
+		uint8_t reference[EnrollmentPinReferenceSize];
+		size_t size = EnrollmentRecordSize(record.credentialSize, record.pinSize);
+		const SavedPinForm form = ClassifySavedPin(record.pin, record.pinSize);
+		if (!size && form == SavedPinForm::Sealed)
+		{
+			size = EnrollmentRecordSize(record.credentialSize, sizeof(reference));
+			overflow = record.pin;
+			WriteEnrollmentPinReference(reference, replacedReference == 0 ? 1 : 0);
+			record.pin = reference;
+			record.pinSize = sizeof(reference);
+		}
+		const int storedReference = ReadEnrollmentPinReference(record.pin, record.pinSize);
+		if (!size || (form == SavedPinForm::Invalid && storedReference < 0 && record.pinSize != SealedPinSize))
 			return ERROR_INVALID_DATA;
 
 		BYTE revision[EnrollmentRevisionSize];
@@ -191,9 +201,22 @@ namespace
 		if (!bytes)
 			return ERROR_OUTOFMEMORY;
 		WriteEnrollmentRecord(bytes, record);
-		const DWORD error = WriteSecret(EnrollmentSecret, rid, bytes, static_cast<DWORD>(size));
+		// An oversized legacy enrollment stages ciphertext in the inactive slot.
+		// Only the record write publishes that slot and the new revision.
+		DWORD error = overflow ?
+			WriteSecret(EnrollmentPinSecrets[storedReference], rid, overflow, SealedPinSize) : ERROR_SUCCESS;
+		if (error == ERROR_SUCCESS)
+			error = WriteSecret(EnrollmentSecret, rid, bytes, static_cast<DWORD>(size));
 		SecureZeroMemory(bytes, size);
 		HeapFree(GetProcessHeap(), 0, bytes);
+
+		const int unused = error == ERROR_SUCCESS && storedReference != replacedReference ? replacedReference : -1;
+		if (unused >= 0)
+		{
+			const DWORD cleanup = WriteSecret(EnrollmentPinSecrets[unused], rid, NULL, 0);
+			if (cleanup != ERROR_SUCCESS && cleanup != ERROR_FILE_NOT_FOUND)
+				EIDCardLibraryTrace(WINEVENT_LEVEL_WARNING, L"Unable to delete unused sealed PIN: 0x%08X", cleanup);
+		}
 		if (error == ERROR_SUCCESS && committedRevision)
 			memcpy(committedRevision, revision, sizeof(revision));
 		return error;
@@ -226,7 +249,7 @@ namespace
 	// the station secret. The scope sealed with the PIN is the RID, 0 for the station.
 	struct PinSlot
 	{
-		LsaValue recordValue, accountValue, stationValue;
+		LsaValue recordValue, accountValue, stationValue, overflowValue;
 		EnrollmentRecordView record = {};
 		PCWSTR secret = NULL;
 		DWORD scope = 0;
@@ -260,6 +283,13 @@ namespace
 				slot->scope = rid;
 				slot->pin = slot->record.pin;
 				slot->pinSize = slot->record.pinSize;
+				const int reference = ReadEnrollmentPinReference(slot->pin, slot->pinSize);
+				if (reference >= 0 && slot->overflowValue.Read(EnrollmentPinSecrets[reference], rid) == ERROR_SUCCESS &&
+					ClassifySavedPin(slot->overflowValue.Bytes(), slot->overflowValue.Size()) == SavedPinForm::Sealed)
+				{
+					slot->pin = slot->overflowValue.Bytes();
+					slot->pinSize = slot->overflowValue.Size();
+				}
 			}
 			if (error != ERROR_FILE_NOT_FOUND)
 				return error;
@@ -279,7 +309,8 @@ namespace
 			EnrollmentRecordView record = slot.record;
 			record.pin = pin;
 			record.pinSize = size;
-			return WriteRecord(rid, record);
+			const int oldReference = ReadEnrollmentPinReference(slot.record.pin, slot.record.pinSize);
+			return WriteRecord(rid, record, NULL, oldReference);
 		}
 		const DWORD error = WriteSecret(slot.secret, slot.scope, pin, static_cast<DWORD>(size));
 		return !pin && error == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : error;
@@ -631,6 +662,7 @@ DWORD EIDStoreEnrollmentCredential(DWORD rid, const BYTE* credential, DWORD cred
 	if (recordError != ERROR_SUCCESS && recordError != ERROR_FILE_NOT_FOUND)
 		return recordError;
 
+	const int oldReference = ReadEnrollmentPinReference(record.pin, record.pinSize);
 	if (credential)
 	{
 		const BYTE* der = NULL;
@@ -679,7 +711,7 @@ DWORD EIDStoreEnrollmentCredential(DWORD rid, const BYTE* credential, DWORD cred
 		return WriteSecret(LegacyCredentialSecret, rid, credential, credentialSize);
 	record.credential = credential;
 	record.credentialSize = credentialSize;
-	return WriteRecord(rid, record);
+	return WriteRecord(rid, record, NULL, oldReference);
 }
 
 DWORD EIDLoadEnrollmentPin(DWORD rid, BOOL allowStationPin, PWSTR* pin)
@@ -703,6 +735,12 @@ DWORD EIDQueryEnrollmentPin(DWORD rid, BOOL allowStationPin, BOOL* sealed)
 	const DWORD error = FindPinSlot(rid, allowStationPin, &slot);
 	if (error != ERROR_SUCCESS)
 		return error;
+	if (ReadEnrollmentPinReference(slot.record.pin, slot.record.pinSize) >= 0)
+	{
+		*sealed = TRUE;
+		return ClassifySavedPin(slot.pin, slot.pinSize) == SavedPinForm::Sealed ?
+			ERROR_SUCCESS : ERROR_DECRYPTION_FAILED;
+	}
 	switch (ClassifySavedPin(slot.pin, slot.pinSize))
 	{
 	case SavedPinForm::None:
@@ -929,7 +967,8 @@ BOOL EIDCommitProtectedEnrollment(PCWSTR account, PCWSTR expectedSid,
 			stored.pin = field.bytes;
 			stored.pinSize = field.size;
 			sealed = field.sealed;
-			return WriteRecord(rid, stored, committedRevision);
+			const int oldReference = ReadEnrollmentPinReference(record.pin, record.pinSize);
+			return WriteRecord(rid, stored, committedRevision, oldReference);
 		});
 	if (error == ERROR_SUCCESS)
 	{

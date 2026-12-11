@@ -151,8 +151,13 @@ BOOL EIDForgetUserAutoLogonPin(__in DWORD dwRid)
 		SetLastError(lock.Status());
 		return FALSE;
 	}
-	if (!dwRid || !EIDIsAutoLogonPinStored(dwRid))
+	if (!dwRid)
+		return FALSE;
+	BOOL sealed = FALSE;
+	const DWORD error = EIDQueryEnrollmentPin(dwRid, FALSE, &sealed);
+	if (error != ERROR_SUCCESS && error != ERROR_INVALID_DATA && error != ERROR_DECRYPTION_FAILED)
 	{
+		SetLastError(error);
 		return FALSE;
 	}
 	return StorePin(dwRid, NULL);

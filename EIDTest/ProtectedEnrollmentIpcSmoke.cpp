@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <lmerr.h>
+#include <ntsecapi.h>
 #include <io.h>
 #include <sddl.h>
 
@@ -29,6 +30,37 @@ namespace
         if (logFile)
             std::fprintf(logFile, "%s (last error %lu)\n", message, GetLastError());
         std::exit(1);
+    }
+
+    void CheckLsaReplacement()
+    {
+        WCHAR nameBuffer[64];
+        swprintf_s(nameBuffer, L"L$_EID_Smoke_%08X", GetCurrentProcessId());
+        const auto nameSize = static_cast<USHORT>(wcslen(nameBuffer) * sizeof(WCHAR));
+        LSA_UNICODE_STRING name{ nameSize, nameSize, nameBuffer };
+        LSA_OBJECT_ATTRIBUTES attributes = {};
+        LSA_HANDLE policy = nullptr;
+        Require(LsaOpenPolicy(nullptr, &attributes, POLICY_CREATE_SECRET, &policy) == 0,
+            "Could not open LSA policy for synthetic secret");
+
+        WCHAR original = L'x', replacement = L'y';
+        LSA_UNICODE_STRING value{ sizeof(WCHAR), sizeof(WCHAR), &original };
+        const NTSTATUS first = LsaStorePrivateData(policy, &name, &value);
+        value.Buffer = &replacement;
+        const NTSTATUS second = LsaStorePrivateData(policy, &name, &value);
+
+        WCHAR oldValueKey[128];
+        swprintf_s(oldValueKey, L"SECURITY\\Policy\\Secrets\\%ls\\OldVal", nameBuffer);
+        DWORD oldValueSize = 0;
+        const LSTATUS oldValue = RegGetValueW(HKEY_LOCAL_MACHINE, oldValueKey,
+            nullptr, RRF_RT_ANY, nullptr, nullptr, &oldValueSize);
+        const NTSTATUS removed = LsaStorePrivateData(policy, &name, nullptr);
+        LsaClose(policy);
+
+        Require(first == 0 && second == 0 && removed == 0, "Could not replace and remove synthetic secret");
+        std::fprintf(logFile, "LSA replacement old value status %ld, size %lu\n", oldValue, oldValueSize);
+        Require(oldValue == ERROR_FILE_NOT_FOUND || (oldValue == ERROR_SUCCESS && oldValueSize == 0),
+            "LSA retained an old value after replacing a private secret");
     }
 
     std::vector<BYTE> InspectFrame()
@@ -285,6 +317,7 @@ int wmain(int argc, wchar_t** argv)
     if (argc != 3 || _wfopen_s(&logFile, argv[2], L"w") != 0)
         return 2;
 
+    CheckLsaReplacement();
     const std::vector<BYTE> inspect = InspectFrame();
     RunExchange(argv[1], "valid inspect with a synthetic missing account", inspect, NERR_UserNotFound, true);
     std::vector<BYTE> truncated = inspect;

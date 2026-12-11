@@ -304,10 +304,15 @@ switch ($PSCmdlet.ParameterSetName) {
     }
     'SetStation' {
         $secure = Read-Host 'Station PIN' -AsSecureString
-        $env:EID_AUTOLOGON_PIN = [Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure))
-        try { Start-Process rundll32.exe -ArgumentList "`"$Dll`",SetAutoLogonPin" -Wait -NoNewWindow }
-        finally { Remove-Item env:EID_AUTOLOGON_PIN }
-        Write-Host 'Station PIN set.'
+        $pinBuffer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+        try {
+            $env:EID_AUTOLOGON_PIN = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($pinBuffer)
+            Start-Process rundll32.exe -ArgumentList "`"$Dll`",SetAutoLogonPin" -Wait -NoNewWindow
+        } finally {
+            [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pinBuffer)
+            Remove-Item env:EID_AUTOLOGON_PIN -ErrorAction SilentlyContinue
+        }
+        Write-Host 'Station PIN save requested. Use -Events to check the result.'
     }
     'ClearStation' {
         Start-Process rundll32.exe -ArgumentList "`"$Dll`",ClearAutoLogonPin" -Wait -NoNewWindow

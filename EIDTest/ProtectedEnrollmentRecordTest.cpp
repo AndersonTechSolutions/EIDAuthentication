@@ -106,7 +106,23 @@ int main()
     assert(ReadEnrollmentRecord(sealedRecord, sizeof(sealedRecord), &view));
     assert(view.pinSize == SealedPinSize && ClassifySavedPin(view.pin, view.pinSize) == SavedPinForm::Sealed);
     sealedRecord[EnrollmentRecordHeaderSize + 4] = 2;
-    assert(!ReadEnrollmentRecord(sealedRecord, sizeof(sealedRecord), &view) && !view.pin);
+    assert(ReadEnrollmentRecord(sealedRecord, sizeof(sealedRecord), &view));
+    assert(view.credentialSize == 2 && ClassifySavedPin(view.pin, view.pinSize) == SavedPinForm::Invalid);
+
+    // A maximum-size legacy import can store a sealed PIN indirectly without
+    // shrinking its credential or changing its revision size.
+    uint8_t reference[EnrollmentPinReferenceSize] = {};
+    WriteEnrollmentPinReference(reference, 1);
+    assert(ReadEnrollmentPinReference(reference, sizeof(reference)) == 1);
+    assert(ReadEnrollmentPinReference(reference, sizeof(reference) - 1) == -1);
+    assert(EnrollmentRecordSize(65374, sizeof(reference)));
+    assert(!EnrollmentRecordSize(65374, SealedPinSize));
+    uint8_t referenced[EnrollmentRecordHeaderSize + sizeof(candidateCredential) + sizeof(reference)] = {};
+    EnrollmentRecordView large = { nextRevision, candidateCredential, sizeof(candidateCredential),
+        reference, sizeof(reference), false };
+    WriteEnrollmentRecord(referenced, large);
+    assert(ReadEnrollmentRecord(referenced, sizeof(referenced), &view));
+    assert(ReadEnrollmentPinReference(view.pin, view.pinSize) == 1);
     assert(EnrollmentRecordSize(65242, EnrollmentPinMaxBytes) == EnrollmentRecordMaxBytes);
     assert(!EnrollmentRecordSize(65243, EnrollmentPinMaxBytes));
     assert(!EnrollmentRecordSize(2, EnrollmentPinMaxBytes + 2));

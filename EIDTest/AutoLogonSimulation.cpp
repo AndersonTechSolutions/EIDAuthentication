@@ -434,6 +434,8 @@ void CheckEnrollmentResults() {
     currentUpdate.ReportResult(STATUS_SUCCESS, STATUS_SUCCESS, nullptr, nullptr);
     Expect(!enrollment.stale && currentUpdate._eMode == CEIDCredential::EidTileLogon && lockDepth == 0,
            "a successful password update clears the stale bit on the current protected enrollment");
+    Expect(savedPinSeals == 1 && savedPinSealedUnderLock,
+           "successful password recovery also seals the existing PIN under the enrollment lock");
 }
 
 
@@ -465,8 +467,9 @@ void CheckSerializationEnrollment() {
                savedPinReadUnderLock && passwordCheckedUnderLock && lockDepth == 0,
            "the current saved PIN is used under the enrollment lock and submits with the lock released");
 
+    const unsigned previousPinSeals = savedPinSeals;
     tile.ReportResult(STATUS_SUCCESS, STATUS_SUCCESS, nullptr, nullptr);
-    Expect(savedPinSeals == 1 && savedPinSealedUnderLock && lockDepth == 0,
+    Expect(savedPinSeals == previousPinSeals + 1 && savedPinSealedUnderLock && lockDepth == 0,
            "a successful tap sign-in seals its saved PIN under the attempt's enrollment lock");
     tile.AuthorizeAutoLogon();
     tile.GetSerialization(&response, &data, nullptr, nullptr);
@@ -475,7 +478,7 @@ void CheckSerializationEnrollment() {
     tile.AuthorizeAutoLogon();
     tile.GetSerialization(&response, &data, nullptr, nullptr);
     tile.ReportResult(STATUS_LOGON_FAILURE, STATUS_SUCCESS, nullptr, nullptr);
-    Expect(response == CPGSR_RETURN_CREDENTIAL_FINISHED && savedPinSeals == 1 && lockDepth == 0,
+    Expect(response == CPGSR_RETURN_CREDENTIAL_FINISHED && savedPinSeals == previousPinSeals + 1 && lockDepth == 0,
            "a tap whose enrollment changed meanwhile, or that failed, seals nothing");
 
     TileEvents events;

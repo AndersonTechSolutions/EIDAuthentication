@@ -13,6 +13,20 @@ constexpr size_t EnrollmentRecordMaxBytes = 0xfffe;
 constexpr size_t EnrollmentPinMaxBytes = SealedPinSize;
 static_assert(EnrollmentPinMaxBytes >= EnrollmentPinTextMaxBytes, "a legacy PIN must fit the field");
 
+constexpr size_t EnrollmentPinReferenceSize = 4;
+
+inline int ReadEnrollmentPinReference(const uint8_t* pin, size_t size)
+{
+	return size == EnrollmentPinReferenceSize && pin[0] == 0 && pin[1] == 0 &&
+		pin[2] == 2 && pin[3] < 2 ? pin[3] : -1;
+}
+
+inline void WriteEnrollmentPinReference(uint8_t* pin, uint8_t slot)
+{
+	const uint8_t reference[] = { 0, 0, 2, slot };
+	memcpy(pin, reference, sizeof(reference));
+}
+
 struct EnrollmentRecordView
 {
 	const uint8_t* revision;
@@ -58,7 +72,8 @@ inline bool ReadEnrollmentRecord(const uint8_t* data, size_t size, EnrollmentRec
 	if ((credentialSize % 2) && data[credentialEnd] != 0)
 		return false;
 	const uint8_t* pin = data + credentialEnd + credentialSize % 2;
-	if (ClassifySavedPin(pin, pinSize) == SavedPinForm::Invalid)
+	if (pinSize != SealedPinSize && ReadEnrollmentPinReference(pin, pinSize) < 0 &&
+		ClassifySavedPin(pin, pinSize) == SavedPinForm::Invalid)
 		return false;
 
 	record->revision = data + sizeof(header);
