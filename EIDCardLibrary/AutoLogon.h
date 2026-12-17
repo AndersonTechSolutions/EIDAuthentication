@@ -21,7 +21,7 @@
 
 When the AutoLogonOnCardInsert policy is set, the credential provider logs on as soon as
 an enrolled card is inserted, with a PIN stored in a LSA secret (readable only by SYSTEM
-and the administrators) :
+and the administrators), sealed by the TPM when the computer has a usable TPM 2.0 :
 - the PIN of the user, learnt by the authentication package at the first successful PIN
   logon of this user on this computer (one PIN per employee, same on every station)
 - else the PIN of the computer, set by SetAutoLogonPin (all the badges share it)
@@ -59,6 +59,7 @@ BOOL EIDIsAutoLogonPinStored(__in DWORD dwRid);
 #define EID_EVENT_PIN_FORGOTTEN		1011
 #define EID_EVENT_CARD_ENROLLED		1012
 #define EID_EVENT_PASSWORD_UPDATED	1013
+#define EID_EVENT_PIN_PROTECTION	1014
 #define EID_EVENT_PIN_ADMIN			1020
 VOID EIDAuditEvent(__in WORD wType, __in DWORD dwEventId, __in PCWSTR szFormat, ...);
 BOOL EIDRegisterEventSource();

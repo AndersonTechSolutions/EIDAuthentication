@@ -102,6 +102,42 @@ int main()
     assert(CompareAndCommitEnrollment(absent, nextRevision, candidate, conflict, persistNew) == conflict);
     assert(CompareAndCommitEnrollment(absent, emptyRevision, candidate, conflict, persistNew) == 0);
 
+    // The PIN field also holds a sealed PIN. The largest credential leaves room for one.
+    uint8_t sealedRecord[EnrollmentRecordHeaderSize + 2 + SealedPinSize] = { 2, 0, 0, 0, 0, 0, 0, 0, 2 };
+    sealedRecord[12] = static_cast<uint8_t>(SealedPinSize);
+    sealedRecord[13] = static_cast<uint8_t>(SealedPinSize >> 8);
+    sealedRecord[16] = 0x44;
+    std::memcpy(sealedRecord + EnrollmentRecordHeaderSize, candidateCredential, sizeof(candidateCredential));
+    const uint8_t sealedHeader[] = { 0, 0, 1, 0 };
+    std::memcpy(sealedRecord + EnrollmentRecordHeaderSize + 2, sealedHeader, sizeof(sealedHeader));
+    assert(ReadEnrollmentRecord(sealedRecord, sizeof(sealedRecord), &view));
+    assert(view.pinSize == SealedPinSize && ClassifySavedPin(view.pin, view.pinSize) == SavedPinForm::Sealed);
+    sealedRecord[EnrollmentRecordHeaderSize + 4] = 2;
+    assert(ReadEnrollmentRecord(sealedRecord, sizeof(sealedRecord), &view));
+    assert(view.credentialSize == 2 && ClassifySavedPin(view.pin, view.pinSize) == SavedPinForm::Invalid);
+
+    // A maximum-size legacy import can store a sealed PIN indirectly without
+    // shrinking its credential or changing its revision size.
+    uint8_t reference[EnrollmentPinReferenceSize] = {};
+    WriteEnrollmentPinReference(reference, 1);
+    assert(ReadEnrollmentPinReference(reference, sizeof(reference)) == 1);
+    assert(ReadEnrollmentPinReference(reference, sizeof(reference) - 1) == -1);
+    assert(EnrollmentRecordSize(65374, sizeof(reference)));
+    assert(!EnrollmentRecordSize(65374, SealedPinSize));
+    uint8_t referenced[EnrollmentRecordHeaderSize + sizeof(candidateCredential) + sizeof(reference)] = {};
+    EnrollmentRecordView large = { nextRevision, candidateCredential, sizeof(candidateCredential),
+        reference, sizeof(reference), false, nullptr, nullptr, nullptr, 0 };
+    WriteEnrollmentRecord(referenced, large);
+    assert(ReadEnrollmentRecord(referenced, sizeof(referenced), &view));
+    assert(ReadEnrollmentPinReference(view.pin, view.pinSize) == 1);
+    referenced[EnrollmentRecordHeaderSize + sizeof(candidateCredential)] ^= 1;
+    assert(ReadEnrollmentRecord(referenced, sizeof(referenced), &view));
+    assert(view.credentialSize == sizeof(candidateCredential));
+    assert(ClassifySavedPin(view.pin, view.pinSize) == SavedPinForm::Invalid);
+    assert(EnrollmentRecordSize(65242, EnrollmentPinMaxBytes) == EnrollmentRecordMaxBytes);
+    assert(!EnrollmentRecordSize(65243, EnrollmentPinMaxBytes));
+    assert(!EnrollmentRecordSize(2, EnrollmentPinMaxBytes + 2));
+
     // Version 3 adds the transfer ID and a separate successful activation revision.
     uint8_t staged[68] = {3, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0};
     staged[16] = 0x35;
@@ -260,6 +296,21 @@ int main()
     assert(recovered.evidenceSize == sizeof(evidence)
         && memcmp(recovered.evidence, evidence, sizeof(evidence)) == 0);
     assert(EnrollmentTransferStatus(recovered, stageId, true) == TransferStatus::Waiting);
+
+    // A maximum-size recoverable transfer can activate with a sealed PIN reference.
+    assert(!EnrollmentRecordSize(61214, SealedPinSize, true, EnrollmentRecoveryMaxBytes));
+    assert(EnrollmentRecordSize(61214, sizeof(reference), true, EnrollmentRecoveryMaxBytes));
+    activatedRecovery.evidence = evidence;
+    activatedRecovery.pin = reference;
+    activatedRecovery.pinSize = sizeof(reference);
+    WriteEnrollmentRecord(afterActivation, activatedRecovery);
+    const size_t referencedRecoverySize = EnrollmentRecordSize(activatedRecovery.credentialSize,
+        activatedRecovery.pinSize, true, activatedRecovery.evidenceSize);
+    assert(ReadEnrollmentRecord(afterActivation, referencedRecoverySize, &recovered));
+    assert(ReadEnrollmentPinReference(recovered.pin, recovered.pinSize) == 1);
+    assert(EnrollmentTransferStatus(recovered, stageId, true) == TransferStatus::Active);
+    assert(recovered.evidenceSize == sizeof(evidence)
+        && memcmp(recovered.evidence, evidence, sizeof(evidence)) == 0);
 
     const uint8_t sequence[] = { 0x30, 2, 5, 0 };
     assert(IsSingleDerSequence(sequence, sizeof(sequence)));

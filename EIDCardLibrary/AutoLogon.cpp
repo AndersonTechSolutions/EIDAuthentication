@@ -67,16 +67,13 @@ BOOL EIDGetAutoLogonPin(__in DWORD dwRid, __out PWSTR* pszPin)
 	return error == ERROR_SUCCESS;
 }
 
+// does not open a sealed PIN : one the TPM refuses makes the tile ask for the PIN
 BOOL EIDHasAutoLogonPin(__in DWORD dwRid)
 {
-	PWSTR szPin = NULL;
-	if (!EIDGetAutoLogonPin(dwRid, &szPin))
-	{
-		return FALSE;
-	}
-	SecureZeroMemory(szPin, wcslen(szPin) * sizeof(WCHAR));
-	EIDFree(szPin);
-	return TRUE;
+	BOOL fSealed = FALSE;
+	const DWORD error = EIDQueryEnrollmentPin(dwRid, TRUE, &fSealed);
+	SetLastError(error);
+	return error == ERROR_SUCCESS;
 }
 
 VOID EIDLearnUserAutoLogonPin(__in DWORD dwRid, __in PCWSTR szPin)
@@ -91,7 +88,7 @@ VOID EIDLearnUserAutoLogonPin(__in DWORD dwRid, __in PCWSTR szPin)
 	{
 		return;
 	}
-	BOOL fChanged = FALSE;
+	PCWSTR szReason = L"first PIN sign-in on this computer";
 	// write only when it changed (the PIN can come from the secret itself)
 	if (RetrievePin(dwRid, &szStoredPin))
 	{
@@ -100,9 +97,15 @@ VOID EIDLearnUserAutoLogonPin(__in DWORD dwRid, __in PCWSTR szPin)
 		EIDFree(szStoredPin);
 		if (fSame)
 		{
+			// seals it if it is still saved in legacy form
+			EIDProtectEnrollmentPin(dwRid, FALSE);
 			return;
 		}
-		fChanged = TRUE;
+		szReason = L"the PIN changed";
+	}
+	else if (GetLastError() != ERROR_FILE_NOT_FOUND)
+	{
+		szReason = L"the saved PIN could not be read";
 	}
 	if (!StorePin(dwRid, szPin))
 	{
@@ -111,19 +114,15 @@ VOID EIDLearnUserAutoLogonPin(__in DWORD dwRid, __in PCWSTR szPin)
 	}
 	EIDAuditEvent(EVENTLOG_INFORMATION_TYPE, EID_EVENT_PIN_LEARNT,
 		L"Saved the tap sign-in PIN of account RID 0x%X after a PIN sign-in (%s).",
-		dwRid, fChanged ? L"the PIN changed" : L"first PIN sign-in on this computer");
+		dwRid, szReason);
 }
 
 BOOL EIDIsAutoLogonPinStored(__in DWORD dwRid)
 {
-	PWSTR szPin = NULL;
-	if (!RetrievePin(dwRid, &szPin))
-	{
-		return FALSE;
-	}
-	SecureZeroMemory(szPin, wcslen(szPin) * sizeof(WCHAR));
-	EIDFree(szPin);
-	return TRUE;
+	BOOL fSealed = FALSE;
+	const DWORD error = EIDQueryEnrollmentPin(dwRid, FALSE, &fSealed);
+	SetLastError(error);
+	return error == ERROR_SUCCESS;
 }
 
 BOOL EIDIsPasswordStale(__in DWORD dwRid)
@@ -152,8 +151,13 @@ BOOL EIDForgetUserAutoLogonPin(__in DWORD dwRid)
 		SetLastError(lock.Status());
 		return FALSE;
 	}
-	if (!dwRid || !EIDIsAutoLogonPinStored(dwRid))
+	if (!dwRid)
+		return FALSE;
+	BOOL sealed = FALSE;
+	const DWORD error = EIDQueryEnrollmentPin(dwRid, FALSE, &sealed);
+	if (error != ERROR_SUCCESS && error != ERROR_INVALID_DATA && error != ERROR_DECRYPTION_FAILED)
 	{
+		SetLastError(error);
 		return FALSE;
 	}
 	return StorePin(dwRid, NULL);

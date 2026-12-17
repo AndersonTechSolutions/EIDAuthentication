@@ -151,6 +151,7 @@
     <ClCompile Include="AutoLogon.cpp" />
     <ClCompile Include="EnrollmentLock.cpp" />
     <ClCompile Include="ProtectedEnrollment.cpp" />
+    <ClCompile Include="SavedPinKey.cpp" />
     <ClCompile Include="CContainer.cpp" />
     <ClCompile Include="CContainerHolderFactory.cpp">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">true</ExcludedFromBuild>
@@ -178,6 +179,9 @@
     <ClInclude Include="EnrollmentRecord.h" />
     <ClInclude Include="EnrollmentStorage.h" />
     <ClInclude Include="ProtectedEnrollment.h" />
+    <ClInclude Include="LsaSecretWrite.h" />
+    <ClInclude Include="SavedPin.h" />
+    <ClInclude Include="SavedPinKey.h" />
     <ClInclude Include="CContainer.h" />
     <ClInclude Include="CContainerHolderFactory.h" />
     <ClInclude Include="CertificateUtilities.h" />

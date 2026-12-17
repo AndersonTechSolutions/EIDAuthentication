@@ -99,28 +99,32 @@ static VOID WriteOutputLine(__in HANDLE hOut, __in PCWSTR szFormat, ...)
 	}
 }
 
-// "<account> TAB <rid> TAB saved|none|error TAB card|-|stale"
+// "<account> TAB <rid> TAB saved|none|error TAB card|-|stale TAB tpm|lsa|-"
+// (the last column, how the saved PIN is protected, was added after the others)
 static VOID WritePinState(__in HANDLE hOut, __in PCWSTR szName, __in DWORD dwRid)
 {
 	WCHAR szPin[32];
-	PCWSTR szCard = L"-";
-	if (EIDIsAutoLogonPinStored(dwRid))
+	PCWSTR szCard = L"-", szProtection = L"-";
+	BOOL fSealed = FALSE;
+	const DWORD dwPinError = EIDQueryEnrollmentPin(dwRid, FALSE, &fSealed);
+	if (dwPinError == ERROR_SUCCESS)
 	{
 		wcscpy_s(szPin, ARRAYSIZE(szPin), L"saved");
+		szProtection = fSealed ? L"tpm" : L"lsa";
 	}
-	else if (GetLastError() == ERROR_FILE_NOT_FOUND)
+	else if (dwPinError == ERROR_FILE_NOT_FOUND)
 	{
 		wcscpy_s(szPin, ARRAYSIZE(szPin), L"none");
 	}
 	else
 	{
-		swprintf_s(szPin, ARRAYSIZE(szPin), L"error 0x%08X", GetLastError());
+		swprintf_s(szPin, ARRAYSIZE(szPin), L"error 0x%08X", dwPinError);
 	}
 	if (dwRid && LsaEIDHasStoredCredential((PWSTR) szName))
 	{
 		szCard = EIDIsPasswordStale(dwRid) ? L"card (password changed)" : L"card";
 	}
-	WriteOutputLine(hOut, L"%s\t0x%X\t%s\t%s", szName, dwRid, szPin, szCard);
+	WriteOutputLine(hOut, L"%s\t0x%X\t%s\t%s\t%s", szName, dwRid, szPin, szCard, szProtection);
 }
 
 // Legacy certificate-only card copy. The file contains an encrypted credential, not a saved PIN.
@@ -300,8 +304,8 @@ extern "C"
 	}
 
 	// rundll32 EIDAuthenticationPackage.dll,ListAutoLogonPins
-	// writes "<account> TAB <rid> TAB saved|none|error" for the station and each local account
-	// to the file named by EID_AUTOLOGON_OUT. Never writes a PIN.
+	// writes the PIN state of the station and each local account (see WritePinState)
+	// to the file named by EID_AUTOLOGON_OUT. Never writes or opens a PIN.
 	void NTAPI ListAutoLogonPins()
 	{
 		HANDLE hOut = OpenOutput();
