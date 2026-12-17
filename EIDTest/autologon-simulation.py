@@ -104,7 +104,7 @@ def credential_provider_code():
     credential = (tests.parent / "EIDCredentialProvider/CEIDCredential.cpp").read_text()
     return "\n".join(function_definition(credential, name) for name in (
         "CEIDCredential::AuthorizeAutoLogon", "SecureFreeString", "CEIDCredential::ClearPending", "CEIDCredential::CaptureEnrollmentAttempt",
-        "CEIDCredential::MatchesEnrollmentAttempt", "CEIDCredential::CompletePending",
+        "CEIDCredential::MatchesEnrollmentAttempt", "CEIDCredential::ActivatePendingTransfer", "CEIDCredential::CompletePending",
         "ReleaseEnrollmentLock", "CEIDCredential::GetSerialization", "CEIDCredential::ReportResult",
     ))
 

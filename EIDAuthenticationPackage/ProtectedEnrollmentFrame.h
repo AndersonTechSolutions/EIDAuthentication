@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <cstring>
 
+#include "../EIDCardLibrary/EnrollmentRecord.h"
+
 namespace ProtectedEnrollment
 {
     constexpr size_t HeaderSize = 24;
@@ -20,7 +22,11 @@ namespace ProtectedEnrollment
     enum class Operation : uint16_t
     {
         Inspect = 1,
-        Commit = 2
+        Commit = 2,
+        Stage = 3,
+        Activation = 4,
+        ExportCrypted = 5,
+        Recover = 6
     };
 
     enum class ResponseKind : uint16_t
@@ -54,6 +60,9 @@ namespace ProtectedEnrollment
         const uint8_t* credential;
         uint32_t credentialSize;
         StringView pin;
+        uint64_t expiresAt;
+        const uint8_t* evidence;
+        uint32_t evidenceSize;
     };
 
     inline uint16_t ReadU16(const uint8_t* bytes)
@@ -87,14 +96,33 @@ namespace ProtectedEnrollment
         switch (candidate.operation)
         {
         case Operation::Inspect:
+        case Operation::Recover:
             if (candidate.pinUnits || candidate.credentialSize)
                 return false;
             break;
         case Operation::Commit:
-            if (!candidate.pinUnits || !candidate.credentialSize)
+            if (!candidate.credentialSize || !candidate.pinUnits)
                 return false;
-            expectedSize += RevisionSize + DigestSize + candidate.credentialSize
-                + 2 * candidate.pinUnits;
+            expectedSize += RevisionSize + DigestSize + candidate.credentialSize + 2 * candidate.pinUnits;
+            break;
+        case Operation::Stage:
+            if (candidate.pinUnits || !CanStageEnrollmentCredential(candidate.credentialSize))
+                return false;
+            expectedSize += RevisionSize + DigestSize + candidate.credentialSize + sizeof(uint64_t);
+            if (candidate.bodySize <= expectedSize + EnrollmentRecoveryDigestSize
+                || candidate.bodySize > expectedSize + EnrollmentRecoveryMaxBytes)
+                return false;
+            expectedSize = candidate.bodySize;
+            break;
+        case Operation::Activation:
+        case Operation::ExportCrypted:
+            if (candidate.pinUnits || candidate.credentialSize)
+                return false;
+            expectedSize += DigestSize;
+            if (candidate.operation == Operation::Activation)
+                expectedSize += RevisionSize;
+            else
+                expectedSize += sizeof(uint64_t);
             break;
         default:
             return false;
@@ -141,17 +169,42 @@ namespace ProtectedEnrollment
         if (!ValidUtf16(candidate.account) || std::memcmp(candidate.sid, sidPrefix, sizeof(sidPrefix)))
             return false;
 
-        if (candidate.operation == Operation::Commit)
+        const uint8_t* fields = candidate.sid + SidSize;
+        if (candidate.operation == Operation::Commit || candidate.operation == Operation::Stage
+            || candidate.operation == Operation::Activation)
         {
-            candidate.revision = candidate.sid + SidSize;
-            candidate.certSha256 = candidate.revision + RevisionSize;
-            candidate.credential = candidate.certSha256 + DigestSize;
+            candidate.revision = fields;
+            fields += RevisionSize;
+        }
+        if (candidate.operation != Operation::Inspect && candidate.operation != Operation::Recover)
+        {
+            candidate.certSha256 = fields;
+            fields += DigestSize;
+        }
+        if (header.credentialSize)
+        {
+            candidate.credential = fields;
             candidate.credentialSize = header.credentialSize;
-            candidate.pin = {candidate.credential + header.credentialSize, header.pinUnits};
+        }
+        if (header.pinUnits)
+        {
+            candidate.pin = {fields + header.credentialSize, header.pinUnits};
             if (!ValidUtf16(candidate.pin))
                 return false;
         }
 
+        if (candidate.operation == Operation::Stage || candidate.operation == Operation::ExportCrypted)
+        {
+            const uint8_t* deadline = fields + candidate.credentialSize;
+            candidate.expiresAt = ReadU32(deadline) | (static_cast<uint64_t>(ReadU32(deadline + 4)) << 32);
+            if (!candidate.expiresAt)
+                return false;
+            if (candidate.operation == Operation::Stage)
+            {
+                candidate.evidence = deadline + sizeof(uint64_t);
+                candidate.evidenceSize = static_cast<uint32_t>(bytes + size - candidate.evidence);
+            }
+        }
         request = candidate;
         return true;
     }

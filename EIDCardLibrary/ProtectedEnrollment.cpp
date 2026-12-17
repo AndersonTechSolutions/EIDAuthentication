@@ -14,6 +14,7 @@
 #include "CertificateValidation.h"
 #include "EnrollmentRecord.h"
 #include "EnrollmentStorage.h"
+#include "GPO.h"
 #include "LsaSecretWrite.h"
 #include "ProtectedEnrollment.h"
 #include "SavedPinKey.h"
@@ -151,12 +152,12 @@ namespace
 		return ERROR_SUCCESS;
 	}
 
-	DWORD CheckCredential(const BYTE* bytes, size_t size)
+	DWORD CheckCredential(const BYTE* bytes, size_t size, bool cryptedOnly = false)
 	{
 		const BYTE* der = NULL;
 		DWORD derSize = 0;
 		EID_PRIVATE_DATA header = {};
-		return ParseCredential(bytes, size, false, &der, &derSize, &header);
+		return ParseCredential(bytes, size, cryptedOnly, &der, &derSize, &header);
 	}
 
 	DWORD ReadRecord(DWORD rid, LsaValue* value, EnrollmentRecordView* record)
@@ -166,21 +167,24 @@ namespace
 			return error;
 		if (!ReadEnrollmentRecord(value->Bytes(), value->Size(), record))
 			return ERROR_INVALID_DATA;
-		return record->credentialSize ? CheckCredential(record->credential, record->credentialSize) : ERROR_SUCCESS;
+		return record->credentialSize ? CheckCredential(record->credential, record->credentialSize, record->transferId != nullptr) : ERROR_SUCCESS;
 	}
 
+	enum class TransferWrite { Preserve, Stage, Activate };
+
 	// Call only while holding the enrollment mutex. The record write commits
-	// the revision, stale flag, credential, and the saved PIN or its reference.
+	// the revision, transfer metadata, stale flag, credential, and saved PIN or its reference.
 	DWORD WriteRecord(DWORD rid, EnrollmentRecordView record, BYTE* committedRevision = NULL,
-		int replacedReference = -1)
+		int replacedReference = -1, TransferWrite transfer = TransferWrite::Preserve)
 	{
 		const BYTE* overflow = NULL;
 		uint8_t reference[EnrollmentPinReferenceSize];
-		size_t size = EnrollmentRecordSize(record.credentialSize, record.pinSize);
+		const bool transferred = record.transferId || transfer == TransferWrite::Stage;
+		size_t size = EnrollmentRecordSize(record.credentialSize, record.pinSize, transferred, record.evidenceSize);
 		const SavedPinForm form = ClassifySavedPin(record.pin, record.pinSize);
 		if (!size && form == SavedPinForm::Sealed)
 		{
-			size = EnrollmentRecordSize(record.credentialSize, sizeof(reference));
+			size = EnrollmentRecordSize(record.credentialSize, sizeof(reference), transferred, record.evidenceSize);
 			overflow = record.pin;
 			WriteEnrollmentPinReference(reference, replacedReference == 0 ? 1 : 0);
 			record.pin = reference;
@@ -188,7 +192,8 @@ namespace
 		}
 		const int storedReference = ReadEnrollmentPinReference(record.pin, record.pinSize);
 		if (!size || (form == SavedPinForm::Invalid && record.pinSize != SealedPinSize &&
-			!IsEnrollmentPinReference(record.pin, record.pinSize)))
+			!IsEnrollmentPinReference(record.pin, record.pinSize)) ||
+			(record.evidenceSize && !IsEnrollmentRecoveryEvidence(record.evidence, record.evidenceSize)))
 			return ERROR_INVALID_DATA;
 
 		BYTE revision[EnrollmentRevisionSize];
@@ -196,15 +201,20 @@ namespace
 		if (status != STATUS_SUCCESS)
 			return LsaError(status);
 		if (IsEmptyEnrollmentRevision(revision) ||
-			(record.revision && memcmp(record.revision, revision, sizeof(revision)) == 0))
+			(record.revision && memcmp(record.revision, revision, sizeof(revision)) == 0) ||
+			(record.transferId && memcmp(record.transferId, revision, sizeof(revision)) == 0))
 			return ERROR_RETRY;
 		record.revision = revision;
+		if (transfer == TransferWrite::Stage)
+			record.transferId = revision;
+		if (transfer == TransferWrite::Activate)
+			record.activationRevision = revision;
 
 		PBYTE bytes = static_cast<PBYTE>(HeapAlloc(GetProcessHeap(), 0, size));
 		if (!bytes)
 			return ERROR_OUTOFMEMORY;
 		WriteEnrollmentRecord(bytes, record);
-		// An oversized legacy enrollment stages ciphertext in the inactive slot.
+		// An oversized enrollment stages ciphertext in the inactive slot.
 		// Only the record write publishes that slot and the new revision.
 		DWORD error = overflow ?
 			WriteSecret(EnrollmentPinSecrets[storedReference], rid, overflow, SealedPinSize) : ERROR_SUCCESS;
@@ -227,7 +237,7 @@ namespace
 	}
 
 	DWORD ReadCredential(DWORD rid, LsaValue* recordValue, LsaValue* legacyValue,
-		const BYTE** credential, DWORD* credentialSize)
+		const BYTE** credential, DWORD* credentialSize, EnrollmentRecordView* state = NULL)
 	{
 		EnrollmentRecordView record = {};
 		const DWORD error = ReadRecord(rid, recordValue, &record);
@@ -237,6 +247,8 @@ namespace
 				return ERROR_FILE_NOT_FOUND;
 			*credential = record.credential;
 			*credentialSize = static_cast<DWORD>(record.credentialSize);
+			if (state)
+				*state = record;
 			return ERROR_SUCCESS;
 		}
 		if (error != ERROR_FILE_NOT_FOUND)
@@ -274,6 +286,20 @@ namespace
 		return error;
 	}
 
+	void ReadRecordPin(DWORD rid, PinSlot* slot)
+	{
+		slot->scope = rid;
+		slot->pin = slot->record.pin;
+		slot->pinSize = slot->record.pinSize;
+		const int reference = ReadEnrollmentPinReference(slot->pin, slot->pinSize);
+		if (reference >= 0 && slot->overflowValue.Read(EnrollmentPinSecrets[reference], rid) == ERROR_SUCCESS &&
+			ClassifySavedPin(slot->overflowValue.Bytes(), slot->overflowValue.Size()) == SavedPinForm::Sealed)
+		{
+			slot->pin = slot->overflowValue.Bytes();
+			slot->pinSize = slot->overflowValue.Size();
+		}
+	}
+
 	// The slot a saved PIN is read from. A versioned record or a present legacy secret
 	// ends the search, so a PIN that can't be opened never falls back to another one.
 	DWORD FindPinSlot(DWORD rid, BOOL allowStationPin, PinSlot* slot)
@@ -283,18 +309,7 @@ namespace
 		{
 			error = ReadRecord(rid, &slot->recordValue, &slot->record);
 			if (error == ERROR_SUCCESS)
-			{
-				slot->scope = rid;
-				slot->pin = slot->record.pin;
-				slot->pinSize = slot->record.pinSize;
-				const int reference = ReadEnrollmentPinReference(slot->pin, slot->pinSize);
-				if (reference >= 0 && slot->overflowValue.Read(EnrollmentPinSecrets[reference], rid) == ERROR_SUCCESS &&
-					ClassifySavedPin(slot->overflowValue.Bytes(), slot->overflowValue.Size()) == SavedPinForm::Sealed)
-				{
-					slot->pin = slot->overflowValue.Bytes();
-					slot->pinSize = slot->overflowValue.Size();
-				}
-			}
+				ReadRecordPin(rid, slot);
 			if (error != ERROR_FILE_NOT_FOUND)
 				return error;
 			error = ReadPinSecret(LegacyPinSecret, rid, &slot->accountValue, slot);
@@ -527,14 +542,23 @@ namespace
 		return ERROR_SUCCESS;
 	}
 
+	DWORD MatchCertificateSha256(const BYTE* der, DWORD derSize, const BYTE expectedSha256[32])
+	{
+		BYTE sha256[32];
+		DWORD size = sizeof(sha256);
+		if (!CryptHashCertificate2(BCRYPT_SHA256_ALGORITHM, 0, NULL, der, derSize, sha256, &size) ||
+			size != sizeof(sha256))
+			return ERROR_INVALID_DATA;
+		return memcmp(sha256, expectedSha256, sizeof(sha256)) == 0 ? ERROR_SUCCESS : ERROR_NOT_FOUND;
+	}
+
 	DWORD VerifyCertificate(const BYTE* der, DWORD derSize, const EID_PRIVATE_DATA& header,
 		const BYTE* expectedSha256)
 	{
-		BYTE sha256[32], sha1[CERT_HASH_LENGTH];
-		DWORD sha256Size = sizeof(sha256), sha1Size = sizeof(sha1);
+		BYTE sha1[CERT_HASH_LENGTH];
+		DWORD sha1Size = sizeof(sha1);
 		if (!IsSingleDerSequence(der, derSize) ||
-			(expectedSha256 && (!CryptHashCertificate2(BCRYPT_SHA256_ALGORITHM, 0, NULL, der, derSize, sha256, &sha256Size) ||
-				sha256Size != sizeof(sha256) || memcmp(sha256, expectedSha256, sizeof(sha256)))) ||
+			(expectedSha256 && MatchCertificateSha256(der, derSize, expectedSha256) != ERROR_SUCCESS) ||
 			!CryptHashCertificate(0, CALG_SHA1, 0, der, derSize, sha1, &sha1Size) ||
 			sha1Size != sizeof(sha1) || memcmp(sha1, header.Hash, sizeof(sha1)))
 			return ERROR_INVALID_DATA;
@@ -583,7 +607,7 @@ namespace
 	}
 }
 
-BOOL EIDReadEnrollmentMarker(DWORD rid, BYTE revision[16], BOOL* versioned)
+BOOL EIDReadEnrollmentMarker(DWORD rid, BYTE revision[16], BOOL* versioned, BOOL* needsActivation)
 {
 	if (!rid || !revision || !versioned)
 		return Finish(ERROR_INVALID_PARAMETER);
@@ -593,6 +617,8 @@ BOOL EIDReadEnrollmentMarker(DWORD rid, BYTE revision[16], BOOL* versioned)
 	LsaValue value;
 	EnrollmentRecordView record = {};
 	const DWORD error = ReadRecord(rid, &value, &record);
+	if (needsActivation)
+		*needsActivation = error == ERROR_SUCCESS && AwaitingEnrollmentActivation(record);
 	if (error == ERROR_FILE_NOT_FOUND)
 	{
 		memset(revision, 0, EnrollmentRevisionSize);
@@ -654,7 +680,8 @@ DWORD EIDLoadEnrollmentCredential(DWORD rid, PBYTE* credential, DWORD* credentia
 	return ERROR_SUCCESS;
 }
 
-DWORD EIDStoreEnrollmentCredential(DWORD rid, const BYTE* credential, DWORD credentialSize, BOOL manualImport)
+DWORD EIDStoreEnrollmentCredential(DWORD rid, const BYTE* credential, DWORD credentialSize,
+	BOOL manualImport, BOOL preserveTransfer)
 {
 	if (!rid || (!credential && (credentialSize || manualImport)))
 		return ERROR_INVALID_PARAMETER;
@@ -668,6 +695,14 @@ DWORD EIDStoreEnrollmentCredential(DWORD rid, const BYTE* credential, DWORD cred
 		return recordError;
 
 	const int oldReference = ReadEnrollmentPinReference(record.pin, record.pinSize);
+	if (!credential || manualImport || !preserveTransfer)
+	{
+		record.transferId = NULL;
+		record.activationRevision = NULL;
+		record.evidence = NULL;
+		record.evidenceSize = 0;
+	}
+
 	if (credential)
 	{
 		const BYTE* der = NULL;
@@ -699,6 +734,10 @@ DWORD EIDStoreEnrollmentCredential(DWORD rid, const BYTE* credential, DWORD cred
 				return error;
 			if (oldDerSize != derSize || memcmp(oldDer, der, derSize) != 0)
 			{
+				record.transferId = NULL;
+				record.activationRevision = NULL;
+				record.evidence = NULL;
+				record.evidenceSize = 0;
 				record.pin = NULL;
 				record.pinSize = 0;
 				record.stale = false;
@@ -781,6 +820,9 @@ DWORD EIDStoreEnrollmentPin(DWORD rid, PCWSTR pin)
 	}
 	if (error != ERROR_SUCCESS)
 		return error;
+
+	if (!slot.secret && AwaitingEnrollmentActivation(slot.record))
+		return ERROR_NOT_READY;
 
 	SavedPinField field = {};
 	error = SealPin(slot.scope, reinterpret_cast<const BYTE*>(pin), size,
@@ -903,11 +945,27 @@ BOOL EIDReadEnrollmentRevision(PCWSTR account, PCWSTR expectedSid, BYTE revision
 	return Finish(error);
 }
 
-BOOL EIDCommitProtectedEnrollment(PCWSTR account, PCWSTR expectedSid,
-	const BYTE expectedRevision[16], const BYTE expectedCertSha256[32],
-	const BYTE* credential, DWORD credentialSize, PCWSTR pin, BYTE committedRevision[16])
+static bool ProtectedCopyDeadlineIsLive(ULONGLONG expiresAt)
 {
-	if (!expectedRevision || !expectedCertSha256 || !committedRevision || !pin)
+	FILETIME systemTime = {};
+	GetSystemTimeAsFileTime(&systemTime);
+	ULARGE_INTEGER ticks = {};
+	ticks.LowPart = systemTime.dwLowDateTime;
+	ticks.HighPart = systemTime.dwHighDateTime;
+	constexpr ULONGLONG epoch = 11644473600ULL;
+	const ULONGLONG seconds = ticks.QuadPart / 10000000ULL;
+	if (seconds < epoch)
+		return false;
+	const ULONGLONG now = seconds - epoch;
+	return expiresAt > now && expiresAt - now <= 90;
+}
+
+static BOOL WriteProtectedEnrollment(PCWSTR account, PCWSTR expectedSid,
+	const BYTE expectedRevision[16], const BYTE expectedCertSha256[32],
+	const BYTE* credential, DWORD credentialSize, PCWSTR pin, ULONGLONG expiresAt,
+	const BYTE* evidence, DWORD evidenceSize, BYTE committedRevision[16])
+{
+	if (!expectedRevision || !expectedCertSha256 || !committedRevision)
 		return Finish(ERROR_INVALID_PARAMETER);
 	DWORD error = EIDCheckLocalSystem();
 	if (error != ERROR_SUCCESS)
@@ -917,7 +975,8 @@ BOOL EIDCommitProtectedEnrollment(PCWSTR account, PCWSTR expectedSid,
 	if (error != ERROR_SUCCESS)
 		return Finish(error);
 	// The size limit does not depend on whether this computer can seal the PIN.
-	if (!EnrollmentRecordSize(credentialSize, EnrollmentPinTextMaxBytes))
+	if (pin ? !EnrollmentRecordSize(credentialSize, EnrollmentPinTextMaxBytes) :
+		(!CanStageEnrollmentCredential(credentialSize) || !IsEnrollmentRecoveryEvidence(evidence, evidenceSize)))
 		return Finish(ERROR_INVALID_DATA);
 
 	const BYTE* der = NULL;
@@ -942,46 +1001,306 @@ BOOL EIDCommitProtectedEnrollment(PCWSTR account, PCWSTR expectedSid,
 		return Finish(currentStatus);
 
 	const EnrollmentRecordView candidate = { NULL, credential, credentialSize,
-		reinterpret_cast<const BYTE*>(pin), pinSize, false };
+		reinterpret_cast<const BYTE*>(pin), pinSize, false, NULL, NULL, evidence, evidenceSize };
 	bool sealed = false;
-	error = CompareAndCommitEnrollment(record, expectedRevision, candidate,
-		static_cast<DWORD>(ERROR_REVISION_MISMATCH), [&](const EnrollmentRecordView& replacement) -> DWORD
-		{
-			if (currentStatus == ERROR_FILE_NOT_FOUND)
-			{
-				const DWORD status = EnsureLegacyEmpty(rid);
-				if (status != ERROR_SUCCESS)
-					return status;
-			}
-			DWORD status = VerifyCertificate(der, derSize, header, expectedCertSha256);
-			if (status != ERROR_SUCCESS)
-				return status;
-			status = VerifyCertificateUnique(rid, der, derSize);
-			if (status != ERROR_SUCCESS)
-				return status;
-			DWORD verifiedRid = 0;
-			status = ResolveLocalAccount(account, expectedSid, &verifiedRid);
-			if (status != ERROR_SUCCESS || verifiedRid != rid)
-				return status == ERROR_SUCCESS ? ERROR_NONE_MAPPED : status;
-			SavedPinField field = {};
-			status = SealPin(rid, replacement.pin, replacement.pinSize,
-				ClassifySavedPin(record.pin, record.pinSize), &field);
-			if (status != ERROR_SUCCESS)
-				return status;
-			EnrollmentRecordView stored = replacement;
-			stored.pin = field.bytes;
-			stored.pinSize = field.size;
-			sealed = field.sealed;
-			const int oldReference = ReadEnrollmentPinReference(record.pin, record.pinSize);
-			return WriteRecord(rid, stored, committedRevision, oldReference);
-		});
-	if (error == ERROR_SUCCESS)
+	const auto store = [&](const EnrollmentRecordView& replacement) -> DWORD
 	{
-		if (!sealed)
-			WarnLsaOnlyOnce();
-		EIDAuditEvent(EVENTLOG_INFORMATION_TYPE, EID_EVENT_CARD_ENROLLED,
-			L"Imported protected card enrollment and saved PIN for local account %s (RID 0x%X, PIN %s).",
-			account, rid, sealed ? L"sealed by the TPM" : L"in LSA only");
+		if (currentStatus == ERROR_FILE_NOT_FOUND)
+		{
+			const DWORD status = EnsureLegacyEmpty(rid);
+			if (status != ERROR_SUCCESS)
+				return status;
+		}
+		DWORD status = VerifyCertificate(der, derSize, header, expectedCertSha256);
+		if (status != ERROR_SUCCESS)
+			return status;
+		status = VerifyCertificateUnique(rid, der, derSize);
+		if (status != ERROR_SUCCESS)
+			return status;
+		DWORD verifiedRid = 0;
+		status = ResolveLocalAccount(account, expectedSid, &verifiedRid);
+		if (status != ERROR_SUCCESS || verifiedRid != rid)
+			return status == ERROR_SUCCESS ? ERROR_NONE_MAPPED : status;
+		if (!pin && !ProtectedCopyDeadlineIsLive(expiresAt))
+			return ERROR_TIMEOUT;
+		const int oldReference = ReadEnrollmentPinReference(record.pin, record.pinSize);
+		if (!pin)
+			return WriteRecord(rid, replacement, committedRevision, oldReference, TransferWrite::Stage);
+		SavedPinField field = {};
+		status = SealPin(rid, replacement.pin, replacement.pinSize,
+			ClassifySavedPin(record.pin, record.pinSize), &field);
+		if (status != ERROR_SUCCESS)
+			return status;
+		EnrollmentRecordView stored = replacement;
+		stored.pin = field.bytes;
+		stored.pinSize = field.size;
+		sealed = field.sealed;
+		return WriteRecord(rid, stored, committedRevision, oldReference);
+	};
+	bool replayed = false;
+	const auto replay = [&](const BYTE* transferId) -> DWORD
+	{
+		if (!ProtectedCopyDeadlineIsLive(expiresAt))
+			return ERROR_TIMEOUT;
+		const DWORD status = VerifyCertificate(der, derSize, header, expectedCertSha256);
+		if (status == ERROR_SUCCESS)
+		{
+			memcpy(committedRevision, transferId, EnrollmentRevisionSize);
+			replayed = true;
+		}
+		return status;
+	};
+	const DWORD conflict = ERROR_REVISION_MISMATCH;
+	error = pin ? CompareAndCommitEnrollment(record, expectedRevision, candidate, conflict, store) :
+		CompareAndStageEnrollment(record, expectedRevision, candidate, conflict,
+			static_cast<DWORD>(ERROR_ALREADY_EXISTS), store, replay);
+	if (error == ERROR_SUCCESS && !replayed)
+	{
+		if (pin)
+		{
+			if (!sealed)
+				WarnLsaOnlyOnce();
+			EIDAuditEvent(EVENTLOG_INFORMATION_TYPE, EID_EVENT_CARD_ENROLLED,
+				L"Imported protected card enrollment and saved PIN for local account %s (RID 0x%X, PIN %s).",
+				account, rid, sealed ? L"sealed by the TPM" : L"in LSA only");
+		}
+		else
+			EIDAuditEvent(EVENTLOG_INFORMATION_TYPE, EID_EVENT_CARD_ENROLLED,
+				L"Staged protected card enrollment for local account %s (RID 0x%X).", account, rid);
 	}
+	return Finish(error);
+}
+
+BOOL EIDCommitProtectedEnrollment(PCWSTR account, PCWSTR expectedSid,
+	const BYTE expectedRevision[16], const BYTE expectedCertSha256[32],
+	const BYTE* credential, DWORD credentialSize, PCWSTR pin, BYTE committedRevision[16])
+{
+	if (!pin)
+		return Finish(ERROR_INVALID_PARAMETER);
+	return WriteProtectedEnrollment(account, expectedSid, expectedRevision, expectedCertSha256,
+		credential, credentialSize, pin, 0, NULL, 0, committedRevision);
+}
+
+BOOL EIDStageProtectedEnrollment(PCWSTR account, PCWSTR expectedSid,
+	const BYTE expectedRevision[16], const BYTE expectedCertSha256[32],
+	const BYTE* credential, DWORD credentialSize, ULONGLONG expiresAt, const BYTE* evidence,
+	DWORD evidenceSize, BYTE transferId[16])
+{
+	return WriteProtectedEnrollment(account, expectedSid, expectedRevision, expectedCertSha256,
+		credential, credentialSize, NULL, expiresAt, evidence, evidenceSize, transferId);
+}
+
+BOOL EIDReadEnrollmentRecovery(PCWSTR account, PCWSTR expectedSid, BYTE transferId[16],
+	PBYTE* evidence, DWORD* evidenceSize)
+{
+	if (!transferId || !evidence || !evidenceSize)
+		return Finish(ERROR_INVALID_PARAMETER);
+	*evidence = NULL;
+	*evidenceSize = 0;
+	// The caller can treat NOT_FOUND as absence only when the record itself has no evidence.
+	const auto failed = [](DWORD error) -> BOOL
+	{
+		return Finish(error == ERROR_NOT_FOUND ? ERROR_GEN_FAILURE : error);
+	};
+
+	DWORD error = EIDCheckLocalSystem();
+	if (error != ERROR_SUCCESS)
+		return failed(error);
+	EnrollmentLock lock;
+	if (lock.Status() != ERROR_SUCCESS)
+		return failed(lock.Status());
+	DWORD rid = 0;
+	error = ResolveLocalAccount(account, expectedSid, &rid);
+	if (error != ERROR_SUCCESS)
+		return failed(error);
+
+	LsaValue value;
+	EnrollmentRecordView record = {};
+	error = ReadRecord(rid, &value, &record);
+	if (error == ERROR_FILE_NOT_FOUND || (error == ERROR_SUCCESS && !record.evidenceSize))
+		return Finish(ERROR_NOT_FOUND);
+	if (error != ERROR_SUCCESS)
+		return failed(error);
+
+	const BYTE* der = NULL;
+	DWORD derSize = 0;
+	EID_PRIVATE_DATA header = {};
+	error = ParseCredential(record.credential, record.credentialSize, true, &der, &derSize, &header);
+	if (error == ERROR_SUCCESS)
+		error = VerifyCertificate(der, derSize, header, NULL);
+	if (error != ERROR_SUCCESS)
+		return failed(error);
+
+	PBYTE copy = static_cast<PBYTE>(HeapAlloc(GetProcessHeap(), 0, record.evidenceSize));
+	if (!copy)
+		return Finish(ERROR_OUTOFMEMORY);
+	memcpy(copy, record.evidence, record.evidenceSize);
+	memcpy(transferId, record.transferId, EnrollmentRevisionSize);
+	*evidence = copy;
+	*evidenceSize = static_cast<DWORD>(record.evidenceSize);
+	return Finish(ERROR_SUCCESS);
+}
+
+BOOL EIDExportCryptedEnrollment(PCWSTR account, PCWSTR expectedSid, const BYTE expectedCertSha256[32],
+	ULONGLONG expiresAt, DWORD maxCredentialSize, PBYTE* credential, DWORD* credentialSize)
+{
+	*credential = NULL;
+	*credentialSize = 0;
+	if (!expectedCertSha256)
+		return Finish(ERROR_INVALID_PARAMETER);
+	DWORD error = EIDCheckLocalSystem();
+	if (error != ERROR_SUCCESS)
+		return Finish(error);
+
+	EnrollmentLock lock;
+	if (lock.Status() != ERROR_SUCCESS)
+		return Finish(lock.Status());
+	DWORD rid = 0;
+	error = ResolveLocalAccount(account, expectedSid, &rid);
+	if (error != ERROR_SUCCESS)
+		return Finish(error);
+
+	LsaValue value, legacy;
+	const BYTE* bytes = NULL;
+	DWORD size = 0;
+	EnrollmentRecordView state = {};
+	error = ReadCredential(rid, &value, &legacy, &bytes, &size, &state);
+	if (error != ERROR_SUCCESS)
+		return Finish(error);
+	if (AwaitingEnrollmentActivation(state))
+		return Finish(ERROR_NOT_READY);
+	BOOL stale = state.stale;
+	if (!state.revision)
+	{
+		error = ReadLegacyStale(rid, &stale);
+		if (error != ERROR_SUCCESS)
+			return Finish(error);
+	}
+	if (stale)
+		return Finish(ERROR_PASSWORD_EXPIRED);
+	const BYTE* der = NULL;
+	DWORD derSize = 0;
+	EID_PRIVATE_DATA header = {};
+	error = ParseCredential(bytes, size, true, &der, &derSize, &header);
+	if (error == ERROR_SUCCESS)
+		error = VerifyCertificate(der, derSize, header, expectedCertSha256);
+	if (error != ERROR_SUCCESS)
+		return Finish(error);
+
+	// Some legacy records reserve an unused trailing DWORD. Copy only the
+	// validated record fields, without trailing space or any enrollment metadata.
+	const DWORD fieldSize = FIELD_OFFSET(EID_PRIVATE_DATA, Data) + header.dwPasswordOffset + header.dwPasswordSize;
+	if (fieldSize > maxCredentialSize || !CanStageEnrollmentCredential(fieldSize))
+		return Finish(ERROR_INVALID_DATA);
+	DWORD verifiedRid = 0;
+	error = ResolveLocalAccount(account, expectedSid, &verifiedRid);
+	if (error != ERROR_SUCCESS || verifiedRid != rid)
+		return Finish(error == ERROR_SUCCESS ? ERROR_NONE_MAPPED : error);
+
+	if (!ProtectedCopyDeadlineIsLive(expiresAt))
+		return Finish(ERROR_TIMEOUT);
+	PBYTE copy = static_cast<PBYTE>(HeapAlloc(GetProcessHeap(), 0, fieldSize));
+	if (!copy)
+		return Finish(ERROR_OUTOFMEMORY);
+	memcpy(copy, bytes, fieldSize);
+	*credential = copy;
+	*credentialSize = fieldSize;
+	return Finish(ERROR_SUCCESS);
+}
+
+BOOL EIDReadEnrollmentActivation(PCWSTR account, PCWSTR expectedSid, const BYTE transferId[16],
+	const BYTE expectedCertSha256[32], BYTE activationRevision[16])
+{
+	// 1168 is reserved for a conclusive mismatch, not a lower-level API failure.
+	const auto failed = [](DWORD error) -> BOOL
+	{
+		return Finish(error == ERROR_NOT_FOUND ? ERROR_GEN_FAILURE : error);
+	};
+
+	if (!transferId || !expectedCertSha256 || !activationRevision)
+		return Finish(ERROR_INVALID_PARAMETER);
+	DWORD error = EIDCheckLocalSystem();
+	if (error != ERROR_SUCCESS)
+		return failed(error);
+	EnrollmentLock lock;
+	if (lock.Status() != ERROR_SUCCESS)
+		return failed(lock.Status());
+	DWORD rid = 0;
+	error = ResolveLocalAccount(account, expectedSid, &rid);
+	if (error != ERROR_SUCCESS)
+		return failed(error);
+
+	PinSlot slot;
+	error = ReadRecord(rid, &slot.recordValue, &slot.record);
+	if (error == ERROR_FILE_NOT_FOUND)
+		return Finish(ERROR_NOT_FOUND);
+	if (error != ERROR_SUCCESS)
+		return failed(error);
+	const EnrollmentRecordView& record = slot.record;
+	const TransferStatus status = EnrollmentTransferStatus(record, transferId,
+		GetPolicyValue(AutoLogonOnCardInsert) != 0);
+	if (status == TransferStatus::Missing)
+		return Finish(ERROR_NOT_FOUND);
+
+	const BYTE* der = NULL;
+	DWORD derSize = 0;
+	EID_PRIVATE_DATA header = {};
+	error = ParseCredential(record.credential, record.credentialSize, true, &der, &derSize, &header);
+	if (error == ERROR_SUCCESS)
+		error = VerifyCertificate(der, derSize, header, NULL);
+	if (error != ERROR_SUCCESS)
+		return failed(error);
+	error = MatchCertificateSha256(der, derSize, expectedCertSha256);
+	if (error != ERROR_SUCCESS)
+		return Finish(error);
+	if (status == TransferStatus::PolicyDisabled)
+		return Finish(ERROR_ACCESS_DISABLED_BY_POLICY);
+	if (status != TransferStatus::Active)
+		return Finish(ERROR_NOT_READY);
+	ReadRecordPin(rid, &slot);
+	BYTE pin[EnrollmentPinTextMaxBytes];
+	size_t pinSize = 0;
+	SavedPinKey key;
+	error = RevealSavedPin(key, rid, slot.pin, slot.pinSize, pin, &pinSize);
+	SecureZeroMemory(pin, sizeof(pin));
+	if (error != ERROR_SUCCESS)
+		return failed(error);
+	memcpy(activationRevision, record.activationRevision, EnrollmentRevisionSize);
+	return Finish(ERROR_SUCCESS);
+}
+
+BOOL EIDActivateEnrollment(DWORD rid, const BYTE expectedRevision[16], PCWSTR typedPin)
+{
+	if (!rid || !expectedRevision || !typedPin)
+		return Finish(ERROR_INVALID_PARAMETER);
+	DWORD error = EIDCheckLocalSystem();
+	if (error != ERROR_SUCCESS)
+		return Finish(error);
+	DWORD pinSize = 0;
+	error = MeasurePin(typedPin, &pinSize);
+	if (error != ERROR_SUCCESS)
+		return Finish(error);
+
+	EnrollmentLock lock;
+	if (lock.Status() != ERROR_SUCCESS)
+		return Finish(lock.Status());
+	LsaValue value;
+	EnrollmentRecordView record = {};
+	error = ReadRecord(rid, &value, &record);
+	if (error != ERROR_SUCCESS)
+		return Finish(error);
+	if (!AwaitingEnrollmentActivation(record) || memcmp(record.revision, expectedRevision, EnrollmentRevisionSize) != 0)
+		return Finish(ERROR_REVISION_MISMATCH);
+
+	SavedPinField field = {};
+	error = SealPin(rid, reinterpret_cast<const BYTE*>(typedPin), pinSize, SavedPinForm::None, &field);
+	if (error != ERROR_SUCCESS)
+		return Finish(error);
+	record.pin = field.bytes;
+	record.pinSize = field.size;
+	record.stale = false;
+	error = WriteRecord(rid, record, NULL, -1, TransferWrite::Activate);
+	if (error == ERROR_SUCCESS && !field.sealed)
+		WarnLsaOnlyOnce();
 	return Finish(error);
 }
