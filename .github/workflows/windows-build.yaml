@@ -5,6 +5,9 @@ on:
   push:
     branches: ['feature/**']
   workflow_dispatch:
+permissions:
+  contents: read
+
 jobs:
   autologon-simulation:
     runs-on: ubuntu-latest
@@ -96,8 +99,24 @@ jobs:
             x64/Release/*.exe
             x64/Release/*.pdb
 
-      - name: upload binaries to release
-        uses: softprops/action-gh-release@v1
-        if: ${{startsWith(github.ref, 'refs/tags/') }}
+  upload-release:
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
         with:
-            files: Installer/EIDInstallx64.exe
+          name: EIDAuthentication-x64-${{ github.sha }}
+
+      - name: Upload installer and checksum to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          asset="EIDInstallx64-${RELEASE_TAG}.exe"
+          mv Installer/EIDInstallx64.exe "$asset"
+          sha256sum -- "$asset" > "$asset.sha256"
+          gh release upload "$RELEASE_TAG" "$asset" "$asset.sha256"
